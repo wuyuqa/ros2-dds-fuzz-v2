@@ -24,7 +24,7 @@ def test_episode_seed_is_an_explicit_opt_in_not_execution_evidence():
         'reset_action_ids': ['recreate_w2', 'recreate_r2'],
     }
     legacy = v2.corpus_v2()
-    assert canonical_hash(legacy) == '7c420c8cc5425828bb3e15b3a7655904d2ba069fb6aa0059ff99db787f883ecd'
+    assert canonical_hash(legacy) == 'bc4a1c7a49785bf55dc6e6415a52b5dbdb83c59a4fa070bb5b409a29f6e0a49c'
     opted = v2.corpus_v2(include_episode=True)
     entries = [e for e in opted['entries'] if e['seed_id'] == v2.CONTINUOUS_EPISODE_SEED]
     assert len(entries) == 1 and entries[0]['document'] == program

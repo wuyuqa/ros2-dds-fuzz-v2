@@ -174,7 +174,7 @@ def test_old_descriptor_and_ledger_remain_identical_to_frozen_card():
     from r2f.core.evidence import canonical_hash
     assert f.topology_descriptor['descriptor_sha256']=='9689aec389dd801ba8eaff00a7b4fdc3b9a22ef7604eb9af1c790e24e6cd894b'
     assert canonical_hash(ledger)=='a20db8636a3ea853e85f8a5465fca44e4961270b3b0d8afffb36616fe91064a0'
-    assert canonical_hash(f.to_dict())=='de1021858c6e60f93ad8200be593dc147d80d998d539ab2a064917b4963646ff'
+    assert canonical_hash(f.to_dict())=='70c02d1fc474e48119537cbedfb968e9505d71784b9a6d6c588bb2138c4f16f1'
 
 
 def test_task_tamper_rejected_and_rejection_reason_regenerated():

@@ -89,7 +89,7 @@ def test_public_worker_keeps_unsupported_refresh_request_and_command_identity(mo
 
 def test_refresh_seed_is_opt_in_and_keeps_the_existing_default_corpus_identity():
     from r2f.modules.s1 import fuzz_mutators_v2 as v2, input_model
-    assert input_model.content_hash(v2.corpus_v2())=='7c420c8cc5425828bb3e15b3a7655904d2ba069fb6aa0059ff99db787f883ecd'
+    assert input_model.content_hash(v2.corpus_v2())=='bc4a1c7a49785bf55dc6e6415a52b5dbdb83c59a4fa070bb5b409a29f6e0a49c'
     source=v2.corpus_v2(include_participant_refresh=True)
     seed=next(e for e in source['entries'] if e['seed_id']==v2.PARTICIPANT_REFRESH_EPISODE_SEED)
     actions=seed['document']['actions']

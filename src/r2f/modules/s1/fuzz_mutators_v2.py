@@ -1653,6 +1653,9 @@ def _topology_edge_program(kind):
 
 def _complex_action_program():
     program = topology_model.generate_program(5, writers=2, readers=2)
+    # This seed waits for a match; unrelated random topics cannot satisfy it.
+    for endpoint in program["endpoints"]:
+        endpoint["topic"] = "/r2f/topology/complex"
     program["actions"].append({"action_id": "barrier_all", "op": "barrier",
                                "endpoint_id": None, "generation": None,
                                "params": {"condition": "all_created",
