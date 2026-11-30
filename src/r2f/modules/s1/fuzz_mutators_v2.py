@@ -1703,10 +1703,11 @@ def concurrent_writers_program():
         "publish_batch", a["endpoint_id"], 1,
         {"count": 1, "start_sequence": 64, "interval_sec": 0.0,
          "payload": "later-same-writer-sentinel"}) for a in publishes]
-    # Publish return and snapshot ACK are not DDS delivery completion. Await
-    # the existing identity-bound delivery contract before closing the capture.
+    # Close on identity-bound final sentinels, leaving any earlier gaps for the
+    # unchanged oracle instead of requiring all delivery before it can judge.
     delivered = topology_model._action("delivered_after_group", "barrier", params={
-        "condition": "delivery", "timeout_sec": 5.0,
+        "condition": "delivery_sentinel", "timeout_sec": 5.0,
+        "publish_action_ids": [a["action_id"] for a in sentinels],
         "endpoint_ids": [e["logical_id"] for e in program["endpoints"]]})
     delivered["depends_on"] = [a["action_id"] for a in sentinels]
     program["actions"] = creates + [barrier] + publishes + sentinels + [delivered,

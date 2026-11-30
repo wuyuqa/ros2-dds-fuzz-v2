@@ -4,6 +4,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 from r2f.campaign.corpus import Corpus, corpus_from_profile
 from r2f.campaign.checkpoint import _identity
 from r2f.campaign.identity import source_manifest
@@ -80,12 +82,45 @@ def test_authored_concurrency_awaits_identity_bound_delivery_after_both_sentinel
     actions = program['actions']
     sentinels = [a for a in actions if a['action_id'].startswith('later_sentinel_')]
     waits = [a for a in actions if a['op'] == 'barrier'
-             and a['params'].get('condition') == 'delivery']
+             and a['params'].get('condition') == 'delivery_sentinel']
     assert len(waits) == 1
     wait = waits[0]
     assert set(wait['params']['endpoint_ids']) == {e['logical_id'] for e in program['endpoints']}
     assert set(wait['depends_on']) == {a['action_id'] for a in sentinels}
+    assert set(wait['params']['publish_action_ids']) == {a['action_id'] for a in sentinels}
     assert 0 < wait['params']['timeout_sec'] <= 10
     assert all(actions.index(a) < actions.index(wait) for a in sentinels)
     assert actions.index(wait) < next(i for i, a in enumerate(actions) if a['action_id'] == 'final')
     assert topology_model.validate_program(program)['status'] == 'valid'
+
+
+@pytest.mark.parametrize("missing,expected_valid", [(0, True), (64, False)])
+def test_authored_concurrency_requires_sentinels_without_requiring_every_sample(tmp_path, missing, expected_valid):
+    from r2f.campaign.topology_adapter import TopologyFactProducer
+    from r2f.runtime.topology_route import run_topology_route
+    from test_topology_delivery_windows import WindowFixture
+    from test_topology_no_obligation_facts import config_for
+
+    # The capture gap needs only one writer; do not require an offline
+    # concurrency/multipeer proof to exercise the authored completion barrier.
+    program = v2.concurrent_writers_program()
+    program['endpoints'] = [e for e in program['endpoints'] if e['logical_id'] != 'w1']
+    program['actions'] = [a for a in program['actions'] if a['endpoint_id'] != 'w1']
+    action_ids = {a['action_id'] for a in program['actions']}
+    for action in program['actions']:
+        action['depends_on'] = [aid for aid in action['depends_on'] if aid in action_ids]
+        action['params'].pop('concurrency_group', None)
+        if 'endpoint_ids' in action['params']:
+            action['params']['endpoint_ids'] = ['w0', 'r0']
+        if 'publish_action_ids' in action['params']:
+            action['params']['publish_action_ids'] = ['later_sentinel_w0']
+    wait = next(a for a in program['actions'] if a['action_id'] == 'delivered_after_group')
+    wait['params']['timeout_sec'] = 0.01
+    config = config_for(program)
+    runtime = run_topology_route(config, tmp_path, backend=WindowFixture(omit={missing}))
+    facts = TopologyFactProducer().produce({
+        'events': runtime['events'], 'runtime': runtime, 'config': config})
+    assert facts['diagnostic_valid'] is expected_valid, (facts['unknown_reasons'], runtime['unknowns'])
+    assert facts['fixture'] is True
+    assert facts['execution_evidence'] is False
+    assert runtime['real_execution'] is False
