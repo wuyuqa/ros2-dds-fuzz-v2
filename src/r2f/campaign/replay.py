@@ -13,7 +13,7 @@ from pathlib import Path
 import uuid
 
 from r2f.core import Registry, ReplayCapsule, Scenario, canonical_hash, raw_sha256, rerun_conformance
-from r2f.core.replay import conformance_signature, validate_replay_attempt
+from r2f.core.replay import conformance_signature, validate_replay_attempt, SIGNATURE_COMPARISON_MODE
 from r2f.core.state_machine import utc_now
 from r2f.modules.s1.module import S1Module, register_exploratory
 from .identity import reject_execution_identity, runtime_config, source_manifest
@@ -1292,7 +1292,7 @@ def replay_cell(capsule_path, *, output_dir, domain_id, runtime=None,
         _write(output / 'derived_capsule.json', capsule.to_dict())
     _write(output / 'attempt.json', attempt)
     report.update({key: attempt.get(key) for key in ('status', 'failure_reason', 'reason_code', 'phase',
-                  'comparison_basis', 'comparison_matches_original', 'runtime_status', 'runtime_reason',
+                  'comparison_basis', 'comparison_matches_original', 'signature_comparison_mode', 'runtime_status', 'runtime_reason',
                   'execution_origin', 'real_runtime_attempt', 'real_ros_execution', 'qualification_errors')})
     if 'boundary_audit' in attempt:
         report['boundary_audit'] = attempt['boundary_audit']
@@ -1373,7 +1373,7 @@ def audit_replay(report_path) -> dict:
                 errors.append('original artifact changed: ' + reference['path'])
         attempt = _json(root / 'attempt.json')
         validate_replay_attempt(attempt)
-        for key in ('status', 'failure_reason', 'comparison_basis', 'comparison_matches_original',
+        for key in ('status', 'failure_reason', 'comparison_basis', 'comparison_matches_original', 'signature_comparison_mode',
                     'runtime_status', 'runtime_reason', 'execution_origin', 'real_runtime_attempt', 'real_ros_execution'):
             if report.get(key) != attempt.get(key):
                 errors.append('report/attempt differs: ' + key)
@@ -1421,7 +1421,11 @@ def audit_replay(report_path) -> dict:
                         capsule_path=report['capsule_path'], origin=report['execution_origin'], context=comparison_context)
                     after_view = _replay_comparison_view(original, new, original=False,
                         capsule_path=report['capsule_path'], origin=report['execution_origin'], context=comparison_context)
-                    before, after = conformance_signature(before_view), conformance_signature(after_view)
+                    # Old attempts retain their original comparison semantics;
+                    # a later implementation must not rewrite an honest failure.
+                    comparison_only = attempt.get('signature_comparison_mode') == SIGNATURE_COMPARISON_MODE
+                    before = conformance_signature(before_view, comparison_only=comparison_only)
+                    after = conformance_signature(after_view, comparison_only=comparison_only)
                     matches = before is not None and after is not None and canonical_hash(before) == canonical_hash(after)
                     if attempt['status'] != ('pass' if matches else 'inconclusive') or attempt.get('comparison_matches_original') is not matches or canonical_hash(attempt.get('original_signature')) != canonical_hash(before) or canonical_hash(attempt.get('replay_signature')) != canonical_hash(after):
                         errors.append('oracle/typed signature comparison mismatch')
