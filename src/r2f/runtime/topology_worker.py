@@ -2469,8 +2469,11 @@ class _EndpointProcess:
             except FileExistsError:
                 attempt += 1
                 stderr_path = self.output_dir / f"{self.role}.{attempt}.stderr.log"
+        worker_module = ('r2f.runtime.identity_sut'
+                         if self.config.get('identity_checks', {}).get('sut_environment') is not None
+                         else 'r2f.runtime.topology_worker')
         self.process = subprocess.Popen(
-            ["/usr/bin/python3", "-B", "-m", "r2f.runtime.topology_worker",
+            ["/usr/bin/python3", "-B", "-m", worker_module,
              json.dumps(self.config, sort_keys=True), self.role],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr,
             env=env, start_new_session=True, cwd=self.config["source_repo"])

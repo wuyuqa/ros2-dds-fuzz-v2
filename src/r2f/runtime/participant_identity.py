@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 from pathlib import Path
 import select
 import signal
@@ -23,9 +24,16 @@ def validate_identity_checks(program, config=None):
     if 'identity_checks' not in program:
         return None
     value = program['identity_checks']
-    if (not isinstance(value, dict) or set(value) != {'initialization'}
+    if (not isinstance(value, dict) or not {'initialization'} <= set(value)
+            or set(value) - {'initialization', 'sut_environment'}
             or value.get('initialization') not in MODES):
         raise ValueError('unsupported_initialization_contract:requires_fresh_process_or_fork_before_participant')
+    if 'sut_environment' in value:
+        ref = value['sut_environment']
+        if (not isinstance(ref, dict) or set(ref) != {'path', 'sha256'}
+                or not isinstance(ref['path'], str) or not Path(ref['path']).is_absolute()
+                or not isinstance(ref['sha256'], str) or not re.fullmatch('[0-9a-f]{64}', ref['sha256'])):
+            raise ValueError('identity_sut_reference_invalid')
     if config is not None and (config.get('rmw') != 'rmw_cyclonedds_cpp'
             or config.get('observation_mode', 'blackbox') != 'blackbox'
             or any(config.get(k) is not None for k in
@@ -53,9 +61,19 @@ def _receive(stream):
     return json.loads(line)
 
 
-def _phases(domain, library_sha256, rendezvous):
+def _phases(domain, library_sha256, rendezvous, *, sut_reference=None):
     from .native_participant import NativeParticipantBackend
     from .topology_worker import CycloneMatchedPeerObserver
+    if sut_reference is not None:
+        from .identity_sut import load_selected_library, observer as sut_observer
+        library, provenance = load_selected_library(sut_reference)
+        class Backend(NativeParticipantBackend):
+            def _load_library(self, config):
+                return library, provenance
+        make_backend = Backend
+        make_observer = lambda: sut_observer(library, provenance)
+    else:
+        make_backend, make_observer = NativeParticipantBackend, CycloneMatchedPeerObserver
     phases = []
     for generation in (1, 2):
         backends = []
@@ -64,18 +82,21 @@ def _phases(domain, library_sha256, rendezvous):
         phases.append(phase)
         try:
             for slot in range(2):
-                backend = NativeParticipantBackend()
+                backend = make_backend()
                 backends.append(backend)
                 row = {'slot': slot}
                 phase['participants'].append(row)
-                created = row['participant_created'] = backend.open({'enabled': True, 'domain_id': domain,
-                    'live_authorization': {'granted': True, 'library_sha256': library_sha256}})
+                open_config = {'enabled': True, 'domain_id': domain,
+                    'live_authorization': {'granted': True, 'library_sha256': library_sha256}}
+                if sut_reference is not None:
+                    open_config['library'] = provenance['library']
+                created = row['participant_created'] = backend.open(open_config)
                 if created.get('real_execution') is not True:
                     raise ValueError('identity_probe_participant_create_failed:' + str(created))
                 reader = row['reader_created'] = backend.builtin_reader()
                 if reader.get('real_execution') is not True:
                     raise ValueError('identity_probe_builtin_reader_create_failed:' + str(reader))
-            observer = CycloneMatchedPeerObserver()
+            observer = make_observer()
             for backend, row in zip(backends, phase['participants']):
                 guid = observer._guid(row['reader_created']['reader_handle'])
                 row['ownership'] = observer.sample_ownership(domain, guid, 'reader')
@@ -109,14 +130,23 @@ def run_identity_probe(config):
               'limitations': ['bounded_observations_not_exhaustive_uniqueness',
                   'iid_is_cyclone_entity_instance_id_not_portable_wire_field',
                   'fork_after_participant_unsupported', 'historical_pre_post_not_reproduced']}
+    sut_reference = contract.get('sut_environment')
+    if sut_reference is not None:
+        result['limitations'].remove('historical_pre_post_not_reproduced')
+        result['limitations'].append('historical_benchmark_not_new_discovery')
     child = pidfd = parent = peer = stream = None
     reaped = False
     try:
         from .native_participant import load_library, VERSION_HEADER, _sha
-        library, provenance = load_library()
-        result['provenance'] = {**provenance, 'version_header': str(VERSION_HEADER),
-                                'version_header_sha256': _sha(VERSION_HEADER),
-                                'version_declaration': VERSION_HEADER.read_text()}
+        if sut_reference is None:
+            library, provenance = load_library()
+            provenance = {**provenance, 'version_header': str(VERSION_HEADER),
+                          'version_header_sha256': _sha(VERSION_HEADER),
+                          'version_declaration': VERSION_HEADER.read_text()}
+        else:
+            from .identity_sut import load_selected_library
+            library, provenance = load_selected_library(sut_reference)
+        result['provenance'] = provenance
         lookup = library.dds_lookup_participant
         lookup.argtypes, lookup.restype = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int32
         count = lookup(config['domain_id'], None, 0)
@@ -126,7 +156,7 @@ def run_identity_probe(config):
         if count != 0 or result['before_initialization']['thread_count'] != 1:
             raise ValueError('identity_probe_requires_fresh_single_threaded_process')
         if contract['initialization'] == 'fresh_process':
-            result['processes'] = [_phases(config['domain_id'], provenance['library_sha256'], lambda *_: None)]
+            result['processes'] = [_phases(config['domain_id'], provenance['library_sha256'], lambda *_: None, sut_reference=sut_reference)]
             result['cleanup_complete'] = result['processes'][0]['cleanup_complete']
         else:
             result['rendezvous'] = []
@@ -145,7 +175,7 @@ def run_identity_probe(config):
                         _send(peer, {'generation': generation, 'phase': phase, 'identity': process_identity()})
                         if _receive(stream) != {'release': generation}:
                             raise ValueError('identity_probe_release_handshake_invalid')
-                    observed = _phases(config['domain_id'], provenance['library_sha256'], child_ready)
+                    observed = _phases(config['domain_id'], provenance['library_sha256'], child_ready, sut_reference=sut_reference)
                     _send(peer, {'completed': observed})
                     os._exit(0 if observed['cleanup_complete'] else 1)
                 except BaseException as exc:
@@ -180,7 +210,7 @@ def run_identity_probe(config):
                     'received_monotonic_ns': result['peer_protocol'][-1]['received_monotonic_ns'],
                     'release_monotonic_ns': time.monotonic_ns()})
                 _send(parent, {'release': generation})
-            result['processes'].append(_phases(config['domain_id'], provenance['library_sha256'], parent_ready))
+            result['processes'].append(_phases(config['domain_id'], provenance['library_sha256'], parent_ready, sut_reference=sut_reference))
             packet = result.get('child_completion_packet')
             if packet is None:
                 packet = receive_child()

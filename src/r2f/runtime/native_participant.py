@@ -287,11 +287,11 @@ def _guid_text(guid):
     return bytes(bytearray(guid.v)).hex() if guid is not None else None
 
 
-def load_library(library_path=None):
+def load_library(library_path=None, *, preload_companions=True):
     """Preload companions and dlopen libddsc; no entity is created."""
     path = Path(library_path or (LIBRARY_DIR / 'libddsc.so.0'))
     preloads = []
-    for name in PRELOAD:
+    for name in (PRELOAD if preload_companions else ()):
         candidate = path.parent / name
         if not candidate.is_file():
             raise NativeParticipantError('capability_gap', 'preload_missing:' + name,
@@ -413,12 +413,15 @@ class NativeParticipantBackend:
                            expected=expected, observed=actual)
         return None
 
+    def _load_library(self, config):
+        return load_library(config.get('library'))
+
     def open(self, config):
         refusal = self._gate(config)
         if refusal is not None:
             return self._record(refusal)
         try:
-            self.library, self.identity = load_library(config.get('library'))
+            self.library, self.identity = self._load_library(config)
         except NativeParticipantError as exc:
             return self._record(blocked(exc.reason, layer=exc.layer, **exc.detail))
         domain = config.get('domain_id', DDS_DOMAIN_DEFAULT)

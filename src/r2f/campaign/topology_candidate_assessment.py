@@ -62,7 +62,11 @@ def provider_assessment(scenario, facts, oracle):
             query_qualified=lookup_raw_matches and not verified.get('unknown_reasons') and bool(verified.get('checks'))
         except (ValueError,KeyError,TypeError,OSError,IndexError,AttributeError):
             pass
+    plan = getattr(scenario, 'mutation_plan', None)
+    final_input = plan.final_config if plan is not None else {}
+    benchmark = final_input.get('topology_program', {}).get('identity_checks', {}).get('sut_environment')
     checks = {
+        'not_historical_benchmark': benchmark is None,
         'exact_target': scenario.target_id == TARGET and facts.get('target_id') == TARGET,
         'typed_facts_schema': facts.get('schema') == 'r2f.s1-topology-facts/v1',
         'primary_fail': oracle.get('rule_id') == RULE and oracle.get('rule_role') == 'primary'

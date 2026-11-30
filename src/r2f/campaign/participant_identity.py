@@ -58,11 +58,25 @@ def _ownership(value, *, domain, gid=None):
     return root, local, samples[0][0]['instance_id'], samples[0][1]['instance_id']
 
 
-def _library_binding(observation, initialization, fixture):
+def _library_binding(observation, initialization, fixture, *, sut_reference=None):
     if fixture:
         return
-    from r2f.runtime.topology_worker import CycloneMatchedPeerObserver
     provenance = observation.get('provenance', {})
+    if sut_reference is not None:
+        from r2f.runtime.identity_sut import verify_provenance
+        verify_provenance(provenance, initialization, sut_reference)
+        return
+    if initialization.get('identity_sut_environment') is not None:
+        # The historical observation happened before exec. Ordinary endpoint
+        # observations must qualify independently against the installed SDK.
+        from r2f.runtime.native_participant import VERSION_HEADER, LIBRARY_DIR
+        import hashlib
+        initialization = {'library': str((LIBRARY_DIR / 'libddsc.so.0').resolve()),
+            'library_sha256': hashlib.sha256((LIBRARY_DIR / 'libddsc.so.0').read_bytes()).hexdigest(),
+            'version_header': str(VERSION_HEADER),
+            'version_header_sha256': hashlib.sha256(VERSION_HEADER.read_bytes()).hexdigest(),
+            'version_declaration': VERSION_HEADER.read_text()}
+    from r2f.runtime.topology_worker import CycloneMatchedPeerObserver
     allowed = CycloneMatchedPeerObserver.VERIFIED_C_ABIS
     _require((provenance.get('header_sha256'), provenance.get('library_sha256'),
               tuple(provenance.get('c_probe_layout', []))) in allowed
@@ -143,17 +157,22 @@ def audit_participant_identity(audit):
               'limitations': ['bounded_observations_not_exhaustive_uniqueness',
                   'no_wire_iid_or_implicit_participant_generation',
                   'fork_after_participant_unsupported', 'historical_pre_post_not_reproduced']}
+    sut_reference = contract.get('sut_environment')
+    if sut_reference is not None:
+        result['limitations'].remove('historical_pre_post_not_reproduced')
+        result['limitations'].append('historical_benchmark_not_new_discovery')
     gids, iids = {}, {}
 
-    def register(guid, iid, entity, raw_ref, subject):
+    def register(guid, iid, entity, raw_ref, subject, *, comparison_scope='installed'):
         for table, value, kind in ((gids, guid, 'guid'), (iids, iid, 'iid')):
-            members = table.setdefault(value, [])
+            members = table.setdefault((comparison_scope, value), [])
             if any(previous['entity'] == entity for previous in members):
                 continue
             current = {'entity': entity, 'raw_ref': raw_ref, 'subject': subject}
             # All logical pairs, rather than a PID-selected representative/star.
             for previous in members:
                 result['conflicts'].append({'kind': kind + '_collision', 'value': value,
+                    'comparison_scope': comparison_scope,
                     'first': previous, 'second': current})
             members.append(current)
 
@@ -217,7 +236,8 @@ def audit_participant_identity(audit):
                     _require(len(participants) == 2 and [p.get('slot') for p in participants] == [0, 1],
                         'initialization_participant_inventory_incomplete')
                     for row in participants:
-                        _library_binding(row.get('ownership', {}), value.get('provenance', {}), audit.fixture)
+                        _library_binding(row.get('ownership', {}), value.get('provenance', {}), audit.fixture,
+                                         sut_reference=sut_reference)
                         root, endpoint, rid, eid = _ownership(row.get('ownership'), domain=event['domain_id'])
                         created, reader = row['participant_created'], row['reader_created']
                         _require(created.get('guid') == root and created.get('domain_id') == event['domain_id']
@@ -232,8 +252,10 @@ def audit_participant_identity(audit):
                         pending_identities.append((endpoint, eid, entity + ['reader'], raw_ref, {**subject, 'kind': 'reader'}))
             if count == 2:
                 _fork_rendezvous(value, child)
+            comparison_scope = ('historical:' + sut_reference['sha256']
+                                if sut_reference is not None else 'installed')
             for registered in pending_identities:
-                register(*registered)
+                register(*registered, comparison_scope=comparison_scope)
             result['initializations'].append({'process': owner, 'raw_ref': raw_ref,
                 'process_count': count, 'generations_per_process': 2, 'participants_per_generation': 2,
                 'provenance': value.get('provenance'), 'cleanup_complete': True})
