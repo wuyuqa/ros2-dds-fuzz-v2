@@ -885,7 +885,12 @@ def _barrier_evaluate(backend, condition, endpoint_ids, handles, events,
         alive = {h["logical_id"]: bool(h.get("alive")) for h in rows}
         ok = (not missing and bool(rows)
               and all(h.get("alive") and h.get("endpoint_gid") and h.get("pid") for h in rows))
-        return ok, {"alive": alive, "missing_endpoints": missing}
+        snapshot = backend.snapshot({h["logical_id"]: h for h in rows}) if ok else None
+        detail = {"alive": alive, "missing_endpoints": missing}
+        if snapshot is not None:
+            detail["snapshot_command_id"] = snapshot.get("command_id")
+            ok = snapshot.get("complete") is True
+        return ok, detail
     if condition in ("matched", "delivery", "delivery_sentinel", "quiescent") and not handles:
         # A barrier over zero live endpoints cannot be satisfied by an empty
         # snapshot alone; it stays an observation gap.

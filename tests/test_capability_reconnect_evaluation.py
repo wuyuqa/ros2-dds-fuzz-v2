@@ -566,17 +566,31 @@ class ReconnectEvaluation(unittest.TestCase):
             FixtureOracle.evaluate.__code__ = original
 
     def test_behavior_source_drift_during_call_is_rejected_and_restored(self):
-        path = ROOT / 'src/r2f/campaign/runtime_adapter.py'
+        from unittest.mock import patch
+        from test_source_manifest_batch import GitFixture
+        from r2f.reports import capability_reconnect
+
+        fixture = GitFixture('runTest')
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        path = fixture.root / 'src/a.py'
         original = path.read_bytes()
+        self.source = source_manifest(fixture.root)
+        self.cp.models['after']['source'] = self.source
+        self.refresh()
         self.oracle.hook = lambda s, f: path.write_bytes(original+b'\n# offline drift fixture\n')
+        # Route only this evaluator's repository measurement to disposable files.
+        module_path = fixture.root / 'src/r2f/reports/capability_reconnect.py'
         try:
-            artifact = self.evaluate()
+            with patch.object(capability_reconnect, '__file__', str(module_path)):
+                artifact = self.evaluate()
             self.assertEqual(artifact['status'], 'rejected')
             self.assertIn('evaluation_source_changed_or_mismatched', str(artifact['diagnostics']))
             self.assertEqual(self.oracle.calls, 1)
             self.assertNotEqual(artifact['call_receipts'][0]['evaluation_source_after'], self.source)
         finally:
             path.write_bytes(original)
+        self.assertEqual(source_manifest(fixture.root), self.source)
 
     def test_registered_service_instance_replacement_is_rejected(self):
         services = self.registry.get_services(self.target_id)
