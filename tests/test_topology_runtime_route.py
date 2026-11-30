@@ -31,8 +31,9 @@ def netem_config(config, spec=None, kind="discovery_netem"):
     return config
 
 
-def config_for(operator="action.insert", *, requests=None, seed=5):
-    program = model.generate_program(7, writers=1, readers=1)
+def config_for(operator="action.insert", *, requests=None, seed=5, program=None):
+    if program is None:
+        program = model.generate_program(7, writers=1, readers=1)
     plan = make_topology_plan(program, requests or [{"operator_id": operator}], rng_seed=seed)
     identity = {"input_identity_schema": INPUT_SCHEMA_V2, "target_id": TOPOLOGY_TARGET,
                 "target_revision": 0, "mutation_kind": "endpoint_program", "carrier": "ros2_endpoint",
@@ -915,3 +916,110 @@ def test_snapshot_complete_boolean_without_raw_ack_does_not_complete_boundary(tm
     assert not after["window_complete"]
     assert not result["real_execution"] and not any(result["mutation_receipt"].values())
 
+
+
+def barrier_swap_program():
+    """Minimal public-input pattern from the retained real swap/barrier failure."""
+    program = model.generate_program(7, writers=1, readers=1)
+    program["actions"] = [
+        {"action_id": "cw", "op": "create", "endpoint_id": "w0", "generation": 1, "params": {}, "depends_on": []},
+        {"action_id": "cr", "op": "create", "endpoint_id": "r0", "generation": 1, "params": {}, "depends_on": []},
+        {"action_id": "matched", "op": "barrier", "endpoint_id": None, "generation": None,
+         "params": {"condition": "matched", "endpoint_ids": ["w0", "r0"], "timeout_sec": 0.01}, "depends_on": []},
+        {"action_id": "sentinel", "op": "publish_batch", "endpoint_id": "w0", "generation": 1,
+         "params": {"count": 1, "start_sequence": 0}, "depends_on": []},
+        {"action_id": "delivered", "op": "barrier", "endpoint_id": None, "generation": None,
+         "params": {"condition": "delivery_sentinel", "endpoint_ids": ["w0", "r0"],
+                    "publish_action_ids": ["sentinel"], "timeout_sec": 0.01}, "depends_on": []},
+    ]
+    return program
+
+
+def test_swap_with_successful_barriers_audits_every_final_action(tmp_path):
+    plan, config, result = run_fixture(tmp_path, "action.swap", program=barrier_swap_program())
+    audit = audit_topology_application(plan, config["input_layer_receipts"], result)
+    assert audit["status"] == "fixture_application_observed"
+    assert audit["layers"][0]["reasons"] == []
+    assert audit["fixture"] and not audit["execution_evidence"]
+    assert not audit["mutation_receipt"]["hit"]
+    assert not audit["candidate_eligible"]
+
+
+@pytest.mark.parametrize("damage,reason", [
+    ("missing_barrier", "barrier_event_missing_or_ambiguous"),
+    ("duplicate_barrier", "barrier_event_missing_or_ambiguous"),
+    ("receipt_drift", "barrier_receipt_mismatch"),
+    ("missing_request", "barrier_snapshot_request_missing"),
+    ("missing_ack", "delivery_snapshot_reply_missing_or_duplicate:command_done"),
+    ("duplicate_ack", "delivery_snapshot_reply_missing_or_duplicate:command_done"),
+    ("foreign_worker", "delivery_snapshot_worker_identity_mismatch:command_done"),
+    ("foreign_run", "delivery_snapshot_run_identity_mismatch"),
+    ("early_ack", "delivery_snapshot_not_fresh_after_creation"),
+    ("late_barrier", "barrier_snapshot_outside_action_clock"),
+    ("wrong_command", "barrier_snapshot_command_mismatch"),
+])
+def test_swap_barrier_receipt_cannot_replace_raw_observation_chain(tmp_path, damage, reason):
+    plan, config, result = run_fixture(tmp_path, "action.swap", program=barrier_swap_program())
+
+    def corrupt(events):
+        start = next(e for e in events if e["event"] == "topology_action_begin"
+                     and e["action_id"] == "matched")
+        barrier = next(e for e in events if e["event"] == "topology_barrier"
+                       and e["action"]["action_id"] == "matched")
+        segment = events[start["event_index"] + 1:barrier["event_index"]]
+        request = next(e for e in segment if e["event"] == "topology_snapshot_requested")
+        ack = next(e for e in segment if e["event"] == "command_done"
+                   and e.get("logical_id") == request["logical_id"])
+        if damage == "missing_barrier":
+            events.remove(barrier)
+        elif damage == "duplicate_barrier":
+            events.insert(events.index(barrier), deepcopy(barrier))
+        elif damage == "receipt_drift":
+            barrier["after"]["attempts"] += 1
+        elif damage == "missing_request":
+            events.remove(request)
+        elif damage == "missing_ack":
+            events.remove(ack)
+        elif damage == "duplicate_ack":
+            events.insert(events.index(ack), deepcopy(ack))
+        elif damage == "foreign_worker":
+            ack["pid"] += 1
+        elif damage == "foreign_run":
+            ack["run_id"] = "other-run"
+        elif damage == "early_ack":
+            ack["monotonic_ns"] = request["monotonic_ns"] - 1
+        elif damage == "late_barrier":
+            barrier["monotonic_ns"] = start["monotonic_ns"] - 1
+        elif damage == "wrong_command":
+            for e in events:
+                if e["event"] == "topology_action_done" and e["action_id"] == "matched":
+                    e["receipt"]["after"]["snapshot_command_id"] = -1
+            barrier["after"]["snapshot_command_id"] = -1
+        return events
+
+    rewrite_raw(result, corrupt)
+    audit = audit_topology_application(plan, config["input_layer_receipts"], result)
+    assert audit["status"] == "incomplete"
+    assert any(reason in r for layer in audit["layers"] for r in layer["reasons"])
+    assert not audit["mutation_receipt"]["hit"]
+    assert not audit["candidate_eligible"]
+
+
+def test_swap_barrier_allows_worker_local_snapshot_command_ids(tmp_path):
+    plan, config, result = run_fixture(tmp_path, "action.swap", program=barrier_swap_program())
+
+    def worker_local_commands(events):
+        for e in events:
+            if e.get("event") in {"topology_snapshot_requested", "match_snapshot",
+                                  "graph_snapshot", "command_done"} and e.get("logical_id") == "r0":
+                e["command_id"] += 100
+            if e.get("event") == "topology_barrier":
+                e["after"]["snapshot_command_id"] = None
+            if e.get("event") == "topology_action_done" and e["action"]["op"] == "barrier":
+                e["receipt"]["after"]["snapshot_command_id"] = None
+        return events
+
+    rewrite_raw(result, worker_local_commands)
+    audit = audit_topology_application(plan, config["input_layer_receipts"], result)
+    assert audit["status"] == "fixture_application_observed"
+    assert not audit["execution_evidence"] and not audit["candidate_eligible"]

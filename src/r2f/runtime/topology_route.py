@@ -325,6 +325,57 @@ def _group_lifecycle_proof(action, events, start, end, receipt, context):
     return [start["event_index"], end["event_index"], *refs]
 
 
+def _barrier_application_proof(action, events, start, end, receipt):
+    """Prove the observation ran; DDS semantics remain the oracle's concern."""
+    from .topology_pair import _delivery_snapshot_chain
+    from .topology_worker import TopologyBackendError
+
+    segment = events[start["event_index"] + 1:end["event_index"]]
+    barriers = [e for e in segment if e.get("event") == "topology_barrier"
+                and e.get("action", {}).get("action_id") == action["action_id"]]
+    if len(barriers) != 1:
+        return "barrier_event_missing_or_ambiguous"
+    barrier = barriers[0]
+    if any(barrier.get(key) != value for key, value in receipt.items()):
+        return "barrier_receipt_mismatch"
+    params = action.get("params", {})
+    after = receipt.get("after") or {}
+    condition = params.get("condition")
+    if (condition not in {"all_created", "matched", "delivery", "delivery_sentinel", "quiescent"}
+            or after.get("condition") != condition or after.get("satisfied") is not True
+            or after.get("cancelled") is not False):
+        return "barrier_observation_not_completed"
+    targets = params.get("endpoint_ids") or start.get("before", {}).get("alive", [])
+    if not targets or len(set(targets)) != len(targets):
+        return "barrier_snapshot_scope_missing_or_ambiguous"
+    for logical_id in targets:
+        requests = [e for e in segment if e.get("event") == "topology_snapshot_requested"
+                    and e.get("logical_id") == logical_id
+                    and e["event_index"] < barrier["event_index"]]
+        if not requests:
+            return "barrier_snapshot_request_missing"
+        request = requests[-1]  # Earlier polling attempts are allowed.
+        creations = [e for e in events[:start["event_index"]]
+                     if e.get("event") == "endpoint_created"
+                     and e.get("logical_id") == logical_id
+                     and e.get("generation") == request.get("generation")]
+        if len(creations) != 1:
+            return "barrier_snapshot_generation_not_bound"
+        try:
+            token = endpoint_identity_at(events, creations[0], before_index=request["event_index"])
+            chain = _delivery_snapshot_chain(
+                token, request.get("command_id"), events,
+                after_index=start["event_index"] + 1, before_index=barrier["event_index"])
+        except (ValueError, TopologyBackendError) as exc:
+            return "barrier_snapshot_unproven:" + str(exc)
+        if not start["monotonic_ns"] <= chain[0]["monotonic_ns"] <= chain[-1]["monotonic_ns"] <= barrier["monotonic_ns"] <= end["monotonic_ns"]:
+            return "barrier_snapshot_outside_action_clock"
+        if (after.get("snapshot_command_id") is not None
+                and after["snapshot_command_id"] != request.get("command_id")):
+            return "barrier_snapshot_command_mismatch"
+    return None
+
+
 def _action_proof(action, events, *, group_context=None):
     aid = action["action_id"]
     starts = [e for e in events if e.get("event") == "topology_action_begin" and e.get("action_id") == aid]
@@ -418,6 +469,10 @@ def _action_proof(action, events, *, group_context=None):
         if token.get("real_ros") is not True and not (
                 retired.get("fixture") is True and retired.get("real_ros") is False):
             return [], "fixture_provenance_missing"
+    elif op == "barrier":
+        reason = _barrier_application_proof(action, events, start, end, receipt)
+        if reason is not None:
+            return [], reason
     elif op == "snapshot":
         if not any(e.get("event") == "topology_pair_observation" for e in segment):
             return [], "snapshot_raw_observation_missing"
