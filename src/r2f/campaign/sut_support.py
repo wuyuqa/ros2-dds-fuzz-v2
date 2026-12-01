@@ -59,4 +59,3 @@ def provenance(row, *, observation_path):
         "raw_sha256": row.get("raw_sha256"),
         "observation_path": observation_path,
     }
-
