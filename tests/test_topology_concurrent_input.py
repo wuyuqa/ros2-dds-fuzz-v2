@@ -33,7 +33,7 @@ def test_concurrency_is_opt_in_and_default_corpus_identity_is_unchanged():
     assert len(pubs) == 2 and len({a['endpoint_id'] for a in pubs}) == 2
     assert all(a['params']['count'] == 64 and a['params']['interval_sec'] == 0 for a in pubs)
     assert all(a['depends_on'] == ['matched_before_group'] for a in pubs)
-    assert all(e['qos']['reliability'] == 'reliable' and e['qos']['depth'] == 128 for e in program['endpoints'])
+    assert all(e['qos']['reliability'] == 'reliable' and e['qos']['depth'] >= 65 for e in program['endpoints'])
     for a in pubs:
         sentinel = next(s for s in program['actions'] if s['action_id'] == 'later_sentinel_' + a['endpoint_id'])
         assert sentinel['params']['start_sequence'] == 64
@@ -71,6 +71,9 @@ def test_canonical_cli_plans_concurrency_and_sentinels_without_execution(tmp_pat
     assert topology_model.validate_program(final)['status'] == 'valid'
     assert len([a for a in final['actions'] if a['params'].get('concurrency_group')]) == 2
     assert len([a for a in final['actions'] if a['action_id'].startswith('later_sentinel_')]) == 2
+    # Two 64-sample bursts plus two final sentinels can share one unread queue.
+    readers = [e for e in final['endpoints'] if e['role'] == 'reader']
+    assert readers and all(e['qos']['depth'] >= 130 for e in readers)
     assert any(a['action_id'].startswith('snapshot_added') for a in final['actions'])
     capsule = json.loads(Path(row['replay_path']).read_text())
     assert capsule['execution'] is None

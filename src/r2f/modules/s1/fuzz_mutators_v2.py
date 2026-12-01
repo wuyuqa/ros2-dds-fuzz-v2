@@ -1688,7 +1688,7 @@ def concurrent_writers_program():
     """
     program = topology_model.generate_program(7, writers=2, readers=1)
     for endpoint in program["endpoints"]:
-        endpoint["qos"].update(reliability="reliable", history="keep_last", depth=128)
+        endpoint["qos"].update(reliability="reliable", history="keep_last", depth=256)
     creates = [a for a in program["actions"] if a["op"] == "create"]
     publishes = [a for a in program["actions"] if a["op"] == "publish_batch"]
     barrier = topology_model._action("matched_before_group", "barrier", params={
