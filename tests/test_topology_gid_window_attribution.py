@@ -16,12 +16,14 @@ def test_multiwriter_samples_keep_gid_attribution_without_promoting_pair_match(t
                           tmp_path, backend=backend)
     rows = [json.loads(line) for line in (tmp_path / 'raw.jsonl').read_text().splitlines()]
     closes = [row for row in rows if row['event'] == 'topology_delivery_window_closed']
-    assert closes
+    assert len(closes) == 2
+    assert {row['writer']: row['expected_sequences'] for row in closes} == {
+        'w0': [0, 1, 2], 'w1': [0]}
     assert all(not row['window_complete'] for row in closes)
     assert all('snapshot_scope_pair_not_matched' in row['reasons'] for row in closes)
     if gid_available:
-        assert all(row['received_sequences'] == [seq for seq in row['expected_sequences'] if seq not in omit]
-                   for row in closes)
+        assert {row['writer']: row['received_sequences'] for row in closes} == {
+            'w0': [0, 2] if omit else [0, 1, 2], 'w1': [0]}
         assert all('active_writer_generation_not_raw_unique' not in row['reasons']
                    and 'receive_active_writer_generation_not_raw_unique' not in row['reasons'] for row in closes)
     else:
