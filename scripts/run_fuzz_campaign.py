@@ -110,6 +110,8 @@ def main(argv=None):
         parser.error("output root must be new or empty: " + str(root))
     root.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
+    dispatch_deadline_monotonic = (None if args.max_wall_seconds is None else
+                                   started + args.max_wall_seconds)
     campaign_id = "fuzz-" + uuid.uuid4().hex
     resume_path = args.resume_from
     total_inputs = 0
@@ -210,7 +212,9 @@ def main(argv=None):
                 out, corpus=corpus, feedback=feedback, scheduler=scheduler, profile=profile,
                 execute=args.execute, runtime=runtime, continuation=continuation,
                 checkpoint_hook=hook, run_id=f"{campaign_id}.{index:04d}", max_inputs=cumulative_cap,
-                max_seconds=cumulative_seconds, expected_source_manifest=source,
+                max_seconds=cumulative_seconds,
+                dispatch_deadline_monotonic=dispatch_deadline_monotonic,
+                expected_source_manifest=source,
                 domain_id=args.domain_id, runtime_boundary=args.runtime_boundary,
                 stop_on_candidate=policy["stop_on_candidate"],
                 stop_on_anomaly=stop_on_anomaly,

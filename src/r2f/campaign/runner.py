@@ -1627,7 +1627,8 @@ def run_exploratory_cycle(output_dir, *, corpus, feedback, scheduler, profile, r
                           auto_replay=None, replay_runtime=None, recipe_releases=None,
                           expected_source_manifest=None, stop_on_candidate=None,
                           stop_on_anomaly=None, candidate_confirm_repeats=None,
-                          candidate_stop_on_candidate=None, max_seconds=None):
+                          candidate_stop_on_candidate=None, max_seconds=None,
+                          dispatch_deadline_monotonic=None):
     """Run one bounded feedback-driven exploratory cycle.
 
     ``execute=False`` performs no runtime call: rows stay ``planned`` and no
@@ -1638,6 +1639,8 @@ def run_exploratory_cycle(output_dir, *, corpus, feedback, scheduler, profile, r
     it does not replace the existing frozen-source or later drift checks.
     max_inputs/max_seconds are absolute cumulative limits, including the
     restored checkpoint's counters/time; overrides leave profile identity intact.
+    dispatch_deadline_monotonic is a process-local absolute monotonic deadline,
+    including caller setup time; an expired deadline stops before dispatch.
     auto_replay/replay_runtime use the same bounded policy as run_campaign,
     after both original report and terminal cycle have been sealed.
     """
@@ -1687,6 +1690,10 @@ def run_exploratory_cycle(output_dir, *, corpus, feedback, scheduler, profile, r
     if max_seconds is not None and (type(max_seconds) not in (int, float)
             or not math.isfinite(max_seconds) or max_seconds <= 0):
         raise ExploratoryCycleError("budget.max_seconds must be finite and positive")
+    if dispatch_deadline_monotonic is not None and (
+            type(dispatch_deadline_monotonic) not in (int, float)
+            or not math.isfinite(dispatch_deadline_monotonic)):
+        raise ExploratoryCycleError("dispatch_deadline_monotonic must be finite")
     warmup = declared_budget.get("warmup_inputs", scheduler.warmup)
     if type(warmup) is not int or warmup < 0:
         raise ExploratoryCycleError("budget.warmup_inputs must be a nonnegative integer")
@@ -1851,8 +1858,11 @@ def run_exploratory_cycle(output_dir, *, corpus, feedback, scheduler, profile, r
         scheduler.advance_feedback(feedback)
 
     def update_elapsed():
-        budget["elapsed_sec"] = elapsed_before + max(0.0, time.monotonic() - started)
-        return max_seconds is not None and budget["elapsed_sec"] >= max_seconds
+        now = time.monotonic()
+        budget["elapsed_sec"] = elapsed_before + max(0.0, now - started)
+        return ((max_seconds is not None and budget["elapsed_sec"] >= max_seconds)
+                or (dispatch_deadline_monotonic is not None
+                    and now >= dispatch_deadline_monotonic))
 
     def checkpoint(phase):
         update_elapsed()

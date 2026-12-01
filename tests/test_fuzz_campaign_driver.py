@@ -210,6 +210,42 @@ def test_wall_cap_prevents_another_dispatch_inside_a_batch(monkeypatch, tmp_path
     assert len(journal["cycles"]) == 1
 
 
+def test_wall_cap_includes_runtime_initialization(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import r2f.campaign.runner as runner
+    from test_feedback_epoch_runner import adapter_runtime
+
+    driver = load_driver(monkeypatch)
+    profile = write_profile(tmp_path, max_inputs=5)
+    clock = [0.0]
+    timer = SimpleNamespace(monotonic=lambda: clock[0])
+    monkeypatch.setattr(driver, "time", timer)
+    monkeypatch.setattr(runner, "time", timer)
+    calls = []
+
+    def runtime(config, output):
+        calls.append(str(output))
+        return adapter_runtime(config, output)
+
+    def initialize_runtime(_boundary):
+        clock[0] = 1.1
+        return runtime
+
+    monkeypatch.setattr(driver, "runtime_for_boundary", initialize_runtime)
+    root = tmp_path / "out"
+    assert driver.main([
+        "--exploratory-profile", str(profile), "--cycle-id", CYCLE,
+        "--output-root", str(root), "--execute", "--seed", "17",
+        "--max-cycles", "3", "--max-wall-seconds", "1",
+    ]) == 1
+    journal = json.loads((root / "campaign-journal.json").read_text())
+    assert calls == []
+    assert journal["stop_reason"] == "wall_clock_cap_reached"
+    assert journal["total_selected"] == 0
+    assert journal["final_cycle"]["selected"] == 0
+    assert journal["final_cycle"]["actual"] == 0
+
+
 def test_interrupt_preserves_completed_progress_and_active_checkpoint(monkeypatch, tmp_path):
     from r2f.campaign.checkpoint import load_checkpoint
     from test_feedback_epoch_runner import adapter_runtime
