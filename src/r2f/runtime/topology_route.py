@@ -950,7 +950,15 @@ def audit_topology_application(plan, input_layer_receipts, runtime, *, config=No
                     layer["reasons"].append("configuration_delta_missing")
                 for spec in changed:
                     eid = spec["logical_id"]
-                    if final_eps.get(eid) != spec:
+                    # Compose independent QoS mutations on the same endpoint.
+                    # Only replacement of this layer's changed fields cancels it;
+                    # a later deadline must not invalidate an earlier depth.
+                    old_qos = old_eps.get(eid, {}).get("qos", {})
+                    changed_qos = {key: value for key, value in spec.get("qos", {}).items()
+                                   if old_qos.get(key) != value}
+                    final_qos = final_eps.get(eid, {}).get("qos", {})
+                    if not changed_qos or any(final_qos.get(key) != value
+                                              for key, value in changed_qos.items()):
                         layer["reasons"].append("configuration_effect_overridden_by_later_layer:" + eid)
                     creation_actions = [a for a in after["actions"] if a["endpoint_id"] == eid and a["op"] in {"create", "recreate"}]
                     if not creation_actions:

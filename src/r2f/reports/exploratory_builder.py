@@ -121,6 +121,101 @@ def _qualify_g01_rejection(root, row, cycle):
     return {str(p.relative_to(root)): canonical_hash(_read(p)) for p in refs}
 
 
+def _qualify_f1_prepared_duplicate(root, row, cycle, capsule, plan):
+    """Regenerate a rejected duplicate and prove that no submission occurred."""
+    from r2f.campaign.checkpoint import _identity, _validate_corpus_binding
+    from r2f.campaign.corpus import Corpus
+    from r2f.campaign.scheduler import ExploratoryScheduler, validated_feedback
+    from r2f.campaign.search_frontier import InputSearchFrontier, derived_record
+    from r2f.campaign.runner import _build_case_plan, _derive_rng_seed
+    from r2f.reports.run_report import _path
+
+    case = root / 'cases' / row['cell_id']
+    names = {'row.json', 'mutation_plan.json', 'runtime_config.json', 'capsule.json'}
+    if (case.is_symlink() or not case.is_dir()
+            or {p.name for p in case.iterdir()} != names
+            or any(p.is_symlink() or not p.is_file() for p in case.iterdir())):
+        raise ValueError('f1_prepared_duplicate_has_execution_artifacts')
+    if (row.get('generation_status') != 'rejected'
+            or row.get('blocked_reason') != 'model_duplicate_content'
+            or row.get('execution_stage') != 'planned' or row.get('actual_run') is not False
+            or row.get('oracle_verdict') != 'not_applicable' or row.get('arm') != 'mutated'
+            or row.get('control_kind') is not None
+            or any(row.get(k) is not False for k in (
+                'candidate_eligible', 'feedback_eligible', 'seal_eligible'))
+            or row.get('workspace_executed') is True
+            or row.get('mutation_receipt') != dict.fromkeys((
+                'planned', 'submitted', 'carrier_admitted', 'configured', 'applied', 'hit',
+                'effect_observed'), False)
+            or any(row.get(k) is not None for k in (
+                'raw_path', 'raw_sha256', 'typed_facts', 'oracle', 'runtime_execution_metadata',
+                'execution_metadata', 'execution', 'input_terminal'))
+            or capsule.execution is not None or capsule.execution_history):
+        raise ValueError('f1_prepared_duplicate_execution_claim_invalid')
+    result = row.get('runtime_result_path')
+    if not isinstance(result, str) or not result:
+        raise ValueError('f1_duplicate_runtime_reference_missing')
+    result = Path(result)
+    result = result if result.is_absolute() else root / result
+    if result.resolve() != case.resolve() / 'runtime' / 'runtime_result.json':
+        raise ValueError('f1_duplicate_runtime_reference_mismatch')
+
+    profile = cycle['profile']
+    cycles = {c['cycle_id'] for c in profile.get('cycles', [])
+              if c.get('target_id') == row['target_id']}
+    if len(cycles) != 1:
+        raise ValueError('f1_duplicate_cycle_ambiguous')
+    identity, seeds, registry = _identity(profile, cycles.pop(), cycle['source_manifest'])
+    scheduler_path = _path(root, 'selection_log.json')
+    saved = _read(scheduler_path)
+    if saved.get('policy') != 'bfs':
+        raise ValueError('f1_prepared_duplicate_requires_bfs')
+    frontier = InputSearchFrontier.from_dict(saved.get('frontier'))
+    frontier.validate_model(profile=profile, seeds=seeds, registry=registry)
+    parents = {k: deepcopy(v['entry']) for k, v in frontier.nodes.items()}
+    corpus_path, feedback_path = _path(root, 'corpus.json'), _path(root, 'feedback.json')
+    corpus = Corpus.from_dict(_read(corpus_path), model_parents=parents)
+    _validate_corpus_binding(corpus, identity, seeds, registry)
+    feedback = validated_feedback(_read(feedback_path)['events'])
+    scheduler = ExploratoryScheduler.from_dict(saved, corpus, feedback, model_parents=parents)
+    try:
+        sequence = int(row['cell_id'].removeprefix(cycle['run_id'] + '.').split('.')[0])
+        if sequence < 0:
+            raise ValueError('negative duplicate selection sequence')
+        selection = scheduler.selection_log[sequence]
+    except (ValueError, IndexError) as exc:
+        raise ValueError('f1_duplicate_selection_missing') from exc
+    parent = frontier.entry(selection)
+    if row['cell_id'] != f"{cycle['run_id']}.{sequence:04d}.{parent['surface_id']}":
+        raise ValueError('f1_duplicate_cell_sequence_mismatch')
+    task = frontier.task(selection['task_id'])
+    history = [e for e in frontier.journal if e['task_id'] == selection['task_id']]
+    if ([e['action'] for e in history] != ['select', 'plan', 'finish']
+            or task.get('generation_outcome') != 'duplicate_content'
+            or task.get('status') != 'rejected' or task.get('actual') is not False
+            or task.get('execution') is not None
+            or history[-1].get('reason') != 'model_duplicate_content'):
+        raise ValueError('f1_prepared_duplicate_model_history_invalid')
+    expected_search = {k: selection[k] for k in (
+        'task_id', 'baseline_content_sha256', 'parent_content_sha256', 'mutation_route',
+        'sampling_kind', 'derivation_depth', 'sample_slot', 'rng_seed')}
+    expected_search.update(mode='input_search_bfs', status='rejected', actual=False, execution=None)
+    _same(row.get('input_search'), expected_search, 'f1_duplicate_search_mismatch')
+    target = registry.get_target(parent['target_id'])
+    contract = target.exploration_contract
+    generated = _build_case_plan(
+        parent, target, contract, contract.surface_by_id[parent['surface_id']],
+        parent['final_config'], selection['mutation_route']['mutator_id'], profile,
+        _derive_rng_seed(scheduler, selection, parent), selection)['plan']
+    record = derived_record(parent, generated)
+    _same(plan, generated.to_dict(), 'f1_duplicate_plan_not_model_generatable')
+    _same(task.get('generated_record'), record, 'f1_duplicate_record_mismatch')
+    _same(row.get('content_sha256'), record['content_sha256'], 'f1_duplicate_content_mismatch')
+    _same(row.get('parent_content_sha256'), parent['content_sha256'], 'f1_duplicate_parent_mismatch')
+    return {str(p.relative_to(root)): canonical_hash(_read(p))
+            for p in (scheduler_path, corpus_path, feedback_path)}
+
+
 def _verify_cycle_input(root, row, report):
     """Verify the optional frozen builder input through the existing auditor.
 
@@ -268,6 +363,8 @@ def qualify_f1_artifacts(root, row, cycle):
                'expected_config_sha256': canonical_hash(final), 'observed_config_sha256': canonical_hash(observed),
                'projection_fields': sorted(final), 'effective_input_sha256': capsule.input['effective_input_sha256'],
                'generation_binding_sha256': canonical_hash(generation)}
+    if row.get('reason_code') == 'model_duplicate_content':
+        references.update(_qualify_f1_prepared_duplicate(root, row, cycle, capsule, plan))
     result_path = case / 'runtime' / 'runtime_result.json'
     qualified = no_execution
     if result_path.exists():

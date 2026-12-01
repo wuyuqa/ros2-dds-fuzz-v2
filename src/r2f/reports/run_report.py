@@ -166,6 +166,13 @@ def boundary_qualification_for_row(root, row, report):
             result = json.loads(result_path.read_text())
     # No artifact root is needed to describe a genuinely unexecuted plan.
     if result is None:
+        if row.get("reason_code") == "model_duplicate_content":
+            # Reopen the prepared case and regenerate its BFS history before
+            # granting a no-execution terminal; the row's labels are no proof.
+            qualified = _f1_adapter_artifact_qualification(root, row, report)
+            if qualified is not None:
+                return {"status": "not_applicable", "eligible": False,
+                        "reason_code": "model_duplicate_content_no_execution", "errors": []}
         return execution_boundary_qualification(report.get("runtime_boundary"), config=config, row=row)
     cell = row.get("cell_id")
     if not isinstance(cell, str) or cell in {"", ".", ".."} or Path(cell).name != cell or "\\" in cell:

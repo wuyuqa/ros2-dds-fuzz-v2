@@ -2909,9 +2909,16 @@ def run_topology(program, config, output_dir, *, backend=None):
         closes = [e for e in events if e.get("event") == "topology_delivery_window_closed"]
         current = [(w, r) for w in live if endpoint_specs[w]["role"] == "writer"
                    for r in live if endpoint_specs[r]["role"] == "reader"]
-        windows_ok = (bool(current) or measured["empty_inventory_verified"]) and not delivery_windows
+        # A freshly observed one-sided managed inventory has no current
+        # writer/reader delivery obligation. This is not an invented delivery
+        # window: all historical closes and still-open windows remain checked.
+        # Real execution additionally needs the backend/kernel-owned inventory;
+        # fixtures retain their existing ineligibility for execution credit.
+        no_live_pair = (bool(live) and not current and lifecycle_ok and observed
+                        and (not backend.real_ros or measured["inventory_complete"]))
+        windows_ok = (bool(current) or measured["empty_inventory_verified"] or no_live_pair) and not delivery_windows
         window_refs = [e["event_index"] for e in closes]
-        if not current and not measured["empty_inventory_verified"]:
+        if not current and not measured["empty_inventory_verified"] and not no_live_pair:
             missing.append("no_current_pair_delivery_window")
         for w, r in current:
             matching = [e for e in closes if e.get("writer") == w and e.get("reader") == r
@@ -2952,6 +2959,9 @@ def run_topology(program, config, output_dir, *, backend=None):
              program_sha256=result["input_receipts"]["program_sha256"],
              lifecycle_complete=lifecycle_ok, observation_complete=bool(observed),
              window_complete=bool(windows_ok), delivery_window_refs=window_refs,
+             delivery_applicability=("not_applicable_no_live_pair" if no_live_pair else
+                                     "not_applicable_empty_inventory" if measured["empty_inventory_verified"] else
+                                     "pair_windows"),
              lifecycle_scope="managed_program_endpoint_generations_only",
              observation_scope="current_worker_snapshot_commands_only_not_full_topology_proof",
              lifecycle_refs=sorted(set(lifecycle_refs)), snapshot_refs=sorted(set(snapshot_refs)),

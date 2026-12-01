@@ -1023,3 +1023,66 @@ def test_swap_barrier_allows_worker_local_snapshot_command_ids(tmp_path):
     audit = audit_topology_application(plan, config["input_layer_receipts"], result)
     assert audit["status"] == "fixture_application_observed"
     assert not audit["execution_evidence"] and not audit["candidate_eligible"]
+
+
+@pytest.mark.parametrize("later_operator,slot,context,first_observed", [
+    ("env.delay", "S1.topology.qos.deadline", {}, True),
+    ("queue.depth", "S1.topology.qos.depth", {"boundary_class": "neighbor"}, False),
+])
+def test_parameter_layers_only_override_the_fields_they_change(
+        tmp_path, later_operator, slot, context, first_observed):
+    # A single endpoint fixes layer selection. A later deadline must not cancel
+    # depth; a second depth mutation really does supersede the earlier value.
+    program = model.generate_program(7, writers=0, readers=1)
+    requests = [
+        {"operator_id": "queue.depth", "slot_id": "S1.topology.qos.depth",
+         "context": {"boundary_class": "neighbor"}},
+        {"operator_id": later_operator, "slot_id": slot, "context": context},
+    ]
+    plan, config, result = run_fixture(tmp_path, requests=requests, program=program)
+    audit = audit_topology_application(plan, config["input_layer_receipts"], result)
+    first = audit["layers"][0]
+    if first_observed:
+        assert first["status"] == "fixture_application_observed", first["reasons"]
+        assert first["reasons"] == []
+    else:
+        assert first["status"] == "unknown"
+        assert "configuration_effect_overridden_by_later_layer:r0" in first["reasons"]
+    assert result["fixture"] and not result["real_execution"]
+    assert not any(audit["mutation_receipt"].values())
+    assert not audit["candidate_eligible"]
+
+
+@pytest.mark.parametrize("snapshot_ack", [None, "missing"])
+def test_reader_only_combination_finishes_without_inventing_delivery_evidence(tmp_path, snapshot_ack):
+    from test_topology_delivery_windows import WindowFixture
+
+    program = model.generate_program(7, writers=0, readers=1)
+    requests = [
+        {"operator_id": "queue.depth", "slot_id": "S1.topology.qos.depth",
+         "context": {"boundary_class": "neighbor"}},
+        {"operator_id": "env.delay", "slot_id": "S1.topology.qos.deadline"},
+        {"operator_id": "env.resource", "slot_id": "S1.topology.environment",
+         "context": {"key": "filter_support"}},
+        {"operator_id": "action.insert", "slot_id": "S1.topology.actions"},
+    ]
+    plan, config = config_for(requests=requests, program=program)
+    with patch("r2f.runtime.topology_worker.RosTopologyBackend.prepare", side_effect=AssertionError("NO ROS")):
+        result = run_pair(config, tmp_path, topology_backend=WindowFixture(snapshot_ack=snapshot_ack))
+    if snapshot_ack is None:
+        assert result["runtime_status"] == "completed", result.get("unknowns")
+        assert result["unknowns"] == []
+        boundary = [e for e in result["events"] if e["event"] == "topology_state_boundary"][-1]
+        assert boundary["window_complete"] is True
+        assert boundary["delivery_window_refs"] == []
+        assert boundary["delivery_applicability"] == "not_applicable_no_live_pair"
+        assert result["application_audit"]["layers"][0]["status"] == "fixture_application_observed"
+        # A model-only, unused environment flag still gets no application credit.
+        assert result["application_audit"]["layers"][2]["status"] == "unsupported"
+        assert not any(e["event"] in {"receive", "topology_delivery_window_open", "topology_delivery_window_closed"}
+                       for e in result["events"])
+    else:
+        assert result["runtime_status"] != "completed"
+    assert result["fixture"] and not result["real_execution"]
+    assert not any(result["mutation_receipt"].values())
+    assert not any(result[key] for key in ("candidate_eligible", "sealed", "mature"))

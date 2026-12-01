@@ -2804,7 +2804,7 @@ def _generate_case(sequence, entry, target, contract, surface, parent, mutator_i
                        blocked_reason=reason, candidate_eligible=False,
                        feedback_eligible=False, seal_eligible=False,
                        oracle_verdict="not_applicable")
-            if topology and outcome == "duplicate_content":
+            if outcome == "duplicate_content" and (topology or target_id in _F1_CYCLE_TARGETS):
                 # Input dedupe never submits a carrier. This terminal is
                 # separately regenerated/reopened by the standalone consumer.
                 row["boundary_qualification"] = {
