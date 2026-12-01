@@ -44,6 +44,89 @@ NETEM_PARAMETER = {"env.delay": "delay_ms", "env.reorder": "reorder_pct",
                    "env.duplicate": "duplicate_pct"}
 
 
+def topology_application_supported(receipt):
+    """Static carrier support only; never an application or effect receipt."""
+    return (receipt["operator_id"] in SUPPORTED_OPERATORS
+            or is_deadline_configuration_delay(receipt))
+
+
+def _topology_model_terminal(plan):
+    from r2f.core.mutation_plan import mutation_plan_noop_reason
+    return bool(mutation_plan_noop_reason(plan) or any(
+        op.applicability_status == "rejected"
+        or op.applicability_result.get("expected_disposition") == "expect_guard_reject"
+        for op in plan.operations))
+
+
+def topology_application_admission_reason(plan):
+    """Name statically unauditable layers without restricting model generation.
+
+    This is not application/effect evidence. Whole-plan no-ops and expected
+    guards retain their existing model terminals; live receipts remain required.
+    """
+    if _topology_model_terminal(plan):
+        return
+    final = {ep["logical_id"]: ep for ep in plan.final_config["topology_program"]["endpoints"]}
+    configuration = {"param.enum", "queue.depth", "param.boundary", "relation.pair",
+                     "timing.shift", "lease.value", "filter.expr", "env.delay"}
+    for receipt in topology_input_layer_receipts(plan):
+        if not topology_application_supported(receipt):
+            return "operator_application_auditor_not_implemented:" + receipt["operator_id"]
+        if receipt["operator_id"] not in configuration:
+            continue
+        before = {ep["logical_id"]: ep for ep in receipt["input_before"]["endpoints"]}
+        for after in receipt["input_after"]["endpoints"]:
+            eid = after["logical_id"]
+            if eid not in before:
+                continue
+            for key, value in after.items():
+                if before[eid].get(key) == value:
+                    continue
+                fields = ([(field, item) for field, item in value.items()
+                           if before[eid].get(key, {}).get(field) != item]
+                          if key == "qos" else [(None, value)])
+                for field, item in fields:
+                    observed = final.get(eid, {}).get(key)
+                    if field is not None:
+                        observed = (observed or {}).get(field)
+                    if observed != item:
+                        return ("configuration_effect_overridden_by_later_layer:"
+                                + eid + ":" + key + (":" + field if field else ""))
+    return None
+
+
+def topology_execution_admission_reason(plan, config):
+    """Reject known application/observation gaps, without granting runtime credit.
+
+    Fast DDS blackbox has public aggregate counts but no directed peer API.
+    Count concurrent endpoints per topic, not all declared endpoints: sequential
+    reuse and independent 1W1R topics retain the legacy observation route.
+    Explicit instrumentation still requires its separate route/build validation.
+    """
+    blocker = topology_application_admission_reason(plan)
+    if (blocker is not None or _topology_model_terminal(plan)
+            or config.get("rmw") != "rmw_fastrtps_cpp"
+            or config.get("observation_mode", "blackbox") != "blackbox"):
+        return blocker
+    program = plan.final_config["topology_program"]
+    endpoints = {ep["logical_id"]: ep for ep in program["endpoints"]}
+    active = {}
+    for action in program["actions"]:
+        eid = action["endpoint_id"]
+        if action["op"] in {"create", "recreate"}:
+            active[eid] = endpoints[eid]
+        elif action["op"] == "destroy":
+            active.pop(eid, None)
+        by_topic = {}
+        for ep in active.values():
+            counts = by_topic.setdefault(ep["topic"], {"writer": 0, "reader": 0})
+            counts[ep["role"]] += 1
+        if any(c["writer"] and c["reader"] and c["writer"] + c["reader"] > 2
+               for c in by_topic.values()):
+            return "fastdds_blackbox_directed_pair_matching_unavailable"
+    return None
+
+
 def topology_route_requested(config):
     return (isinstance(config, dict) and (
         config.get("target_id") == TOPOLOGY_TARGET
@@ -859,7 +942,7 @@ def audit_topology_application(plan, input_layer_receipts, runtime, *, config=No
                      "status": "unknown", "reasons": [], "raw_refs": [], "hit": False,
                      "execution_evidence": False, "candidate_eligible": False}
             audit["layers"].append(layer)
-            if operator not in SUPPORTED_OPERATORS and not configuration_audit:
+            if not topology_application_supported(receipt):
                 reasons = ["operator_application_auditor_not_implemented:" + operator]
                 if operator in NETEM_NAMED_OPERATORS:
                     # The netem window is a config-level environment mutation

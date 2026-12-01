@@ -346,7 +346,7 @@ def test_worker_alias_writer2_is_in_raw_active_writer_inventory(tmp_path):
     assert not boundary["window_complete"]
     closes = [e for e in events if e["event"] == "topology_delivery_window_closed"]
     assert closes and not any(c["window_complete"] for c in closes)
-    assert all("active_writer_generation_not_raw_unique" in c["reasons"] for c in closes)
+    assert all("receive_active_writer_generation_not_raw_unique" in c["reasons"] for c in closes)
 
 
 def test_writer_without_reader_keeps_original_send_actions(tmp_path):

@@ -1235,13 +1235,16 @@ def _verify_topology_model_terminal(root, row, report):
                "control_kind", "mutation_plan", "input_layer_receipts", "binding",
                "generation_status", "reason_code", "content_sha256", "parent_content_sha256",
                "no_effective_input_reason", "candidate_eligible", "feedback_eligible",
-               "input_search", "topology_chain_accounting"}
+               "input_search", "topology_chain_accounting", "execution_blocker_reason", "seal_eligible"}
     if (set(row) - allowed or row.get("actual_run") is not False
             or row.get("execution_stage") != "planned" or row.get("arm") != "mutated"
             or row.get("control_kind") is not None or row.get("oracle_verdict") != "not_applicable"
             or row.get("candidate_eligible") is not False or row.get("feedback_eligible") is not False
             or row.get("input_layer_receipts") != [] or not isinstance(row.get("mutation_plan"), dict)
-            or row.get("reason_code") not in {"model_guard_terminal", "no_effective_input"}):
+            or row.get("reason_code") not in {"model_guard_terminal", "no_effective_input", "topology_execution_not_admitted"}):
+        raise ValueError("topology_model_terminal_shape_invalid")
+    if (row["reason_code"] != "topology_execution_not_admitted"
+            and any(key in row for key in ("execution_blocker_reason", "seal_eligible"))):
         raise ValueError("topology_model_terminal_shape_invalid")
     if row.get("binding") != {"status": "not_executed", "silent_normalization": False,
                               "detail": row["reason_code"]}:
@@ -1270,6 +1273,15 @@ def _verify_topology_model_terminal(root, row, report):
         outcome = ("compile_time_no_change" if compile_noop and
                    record["runtime_windows"] == parent.get("runtime_windows", []) else "no_effective_input")
         reason, detail = "no_effective_input", noop
+    elif row["reason_code"] == "topology_execution_not_admitted":
+        from r2f.runtime.topology_route import topology_execution_admission_reason
+        blocker = topology_execution_admission_reason(plan, dict(report["profile"], rmw=row["rmw"]))
+        if (blocker is None or row.get("execution_blocker_reason") != blocker
+                or row.get("seal_eligible") is not False
+                or "no_effective_input_reason" in row
+                or task.get("generation_outcome") not in {"new_input", "duplicate_content"}):
+            raise ValueError("topology_execution_admission_regeneration_mismatch")
+        outcome, reason, detail = task["generation_outcome"], "topology_execution_not_admitted", None
     else:
         raise ValueError("topology_model_terminal_not_generated_guard_or_noop")
     saved_plan = json.loads(_path(root, str(case / "mutation_plan.json")).read_text())

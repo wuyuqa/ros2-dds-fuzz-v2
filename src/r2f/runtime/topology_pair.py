@@ -1451,9 +1451,8 @@ def _delivery_window_evidence(opened, events, *, before_index=None):
                      and e.get("send_sequence") == seq]
         if len(inventory) != 1:
             reasons.append("send_sequence_not_raw_unique")
-        active, _ = _raw_active_writer_inventory(prefix, w["logical_id"], send["monotonic_ns"])
-        if active != 1 and not direct_peer_match:
-            reasons.append("active_writer_generation_not_raw_unique")
+        # bound() already pins this send to the exact writer incarnation.
+        # Other writers do not erase its obligation, including a lost sample.
         expected[seq] = send
     requests = [e for e in rows if e.get("event") == "topology_delivery_window_publish_requested"
                 and e.get("open_ref") == start]
@@ -1506,7 +1505,7 @@ def _delivery_window_evidence(opened, events, *, before_index=None):
             reasons.append("receive_without_current_window_send")
             continue
         active, _ = _raw_active_writer_inventory(prefix, w["logical_id"], sample["monotonic_ns"])
-        if active != 1 and not direct_peer_match:
+        if active != 1 and not direct_peer_match and publisher is None:
             reasons.append("receive_active_writer_generation_not_raw_unique")
             continue
         basis = "direct_publish_occurrence" if occurrence_witness is not None else "direct_publisher_gid"
