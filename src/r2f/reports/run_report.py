@@ -86,6 +86,57 @@ def topology_nohit_continuation(config, result, row, qualified):
     return True
 
 
+
+def g01_unknown_continuation(config, result, row, qualified, output_root):
+    """Audit one finite absence observation without granting judged credit.
+
+    An incompatible pair's absent match/delivery is not proof of permanent
+    absence. Keep its canonical stage, unknown verdict and strict qualification
+    failure, but do not make this expected observation limit stop shared fuzz.
+    """
+    from r2f.campaign.runtime_adapter import G01_TARGET
+    if (config.get("target_id") != G01_TARGET
+            or row.get("observation_status") != "unknown_no_relation_effect_proof"):
+        return False
+    if (qualified.get("qualification_errors") != ["real_judged_execution_missing"]
+            or qualified.get("real_ros_execution") is not False
+            or qualified.get("real_runtime_attempt") is not True
+            or (qualified.get("boundary_audit") or {}).get("valid") is not True
+            or row.get("execution_stage") != "mutation_applied"
+            or row.get("actual_run") is not True
+            or any(row.get(k) is not False for k in
+                   ("candidate_eligible", "feedback_eligible", "seal_eligible"))):
+        raise ValueError("g01_unknown_terminal_strict_gates_failed")
+    # Derive the capsule location from the caller-owned canonical runtime root.
+    # Re-ingest raw rather than trusting saved facts, receipts or status labels.
+    capsule_path = Path(output_root).parent / "capsule.json"
+    capsule = ReplayCapsule.from_dict(json.loads(capsule_path.read_text()))
+    from r2f.modules.s1.module import resolve_services
+    services = resolve_services(config["target_id"], exploratory=True)
+    expected = ingest_execution(Scenario.from_dict(config["scenario"]), config, result, capsule, services=services)
+    for key in ("execution_stage", "actual_run", "typed_facts", "oracle", "oracle_verdict",
+                "rule_id", "mutation_receipt", "precondition_receipts", "observation_receipts",
+                "raw_path", "raw_sha256", "runtime_status", "runtime_reason",
+                "runtime_execution_metadata", "observation_status", "observation_unknown_reasons"):
+        if canonical_hash(row.get(key)) != canonical_hash(expected.get(key)):
+            raise ValueError("g01_unknown_terminal_recomputed_ingest_differs:" + key)
+    facts, receipt, oracle = expected["typed_facts"], expected["mutation_receipt"], expected["oracle"]
+    if (expected.get("ingestion_error") or expected["execution_stage"] != "mutation_applied"
+            or expected["runtime_status"] != "completed"
+            or expected["oracle_verdict"] != "unknown"
+            or oracle.get("reason_codes") != ["prohibited_event_absence_not_established"]
+            or oracle.get("forbidden_residuals") != []
+            or not all(facts.get(k) is True for k in ("environment_healthy", "process_healthy",
+                       "preconditions_reached", "endpoint_identity_complete",
+                       "configuration_intervention_verified"))
+            or facts.get("relation_effect_observed") is not False
+            or not all(receipt.get(k) is True for k in
+                       ("planned", "submitted", "carrier_admitted", "configured", "applied", "hit"))
+            or receipt.get("effect_observed") is not False):
+        raise ValueError("g01_unknown_terminal_observation_not_established")
+    return True
+
+
 def execution_boundary_qualification(runtime_boundary=None, *, config=None, result=None,
                                      row=None, formal_runtime=False, output_root=None):
     """Combine caller selection and complete execution evidence after runtime.
@@ -137,6 +188,11 @@ def execution_boundary_qualification(runtime_boundary=None, *, config=None, resu
             terminal = topology_nohit_continuation(config, result, row, qualified)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             errors.append("topology_nohit_terminal_invalid:" + str(exc))
+    elif row.get("observation_status") == "unknown_no_relation_effect_proof":
+        try:
+            terminal = g01_unknown_continuation(config, result, row, qualified, output_root)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            errors.append("g01_unknown_terminal_invalid:" + str(exc))
     return {"status": "terminal_unqualified" if terminal else ("qualified" if not errors else "invalid"),
             "continuation_eligible": terminal,
             "reason_code": "boundary_execution_qualified" if not errors else errors[0],
@@ -166,6 +222,15 @@ def boundary_qualification_for_row(root, row, report):
             result = json.loads(result_path.read_text())
     # No artifact root is needed to describe a genuinely unexecuted plan.
     if result is None:
+        from r2f.campaign.runtime_adapter import G01_TARGET
+        if row.get("target_id") == G01_TARGET and row.get("mutation_plan") is None:
+            # G01 generation guards have no runtime to qualify. Reopen their
+            # canonical rejection proof before retaining them in the ledger.
+            qualified = _f1_adapter_artifact_qualification(root, row, report)
+            if qualified is None or qualified.get("real_runtime_attempt") is not False:
+                raise ValueError("g01_generation_rejection_proof_missing")
+            return {"status": "not_applicable", "eligible": False,
+                    "reason_code": "g01_generation_rejection_no_execution", "errors": []}
         if row.get("reason_code") == "model_duplicate_content":
             # Reopen the prepared case and regenerate its BFS history before
             # granting a no-execution terminal; the row's labels are no proof.
@@ -1453,7 +1518,8 @@ def _f1_adapter_artifact_qualification(root, row, report):
     if not qualified["real_ros_execution"]:
         if any(row.get(key) is True for key in ("candidate_eligible", "feedback_eligible", "seal_eligible")):
             raise ValueError("f1_unqualified_execution_claims_eligibility")
-        if row.get("actual_run") is True or row.get("execution_stage") in {"effect_observed", "judged"}:
+        if ((row.get("actual_run") is True or row.get("execution_stage") in {"effect_observed", "judged"})
+                and qualified.get("continuation_eligible") is not True):
             raise ValueError("f1_execution_not_qualified:" + ",".join(qualified["qualification_errors"]))
     return qualified
 

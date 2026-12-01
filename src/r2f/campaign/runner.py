@@ -3027,6 +3027,16 @@ def _generate_case(sequence, entry, target, contract, surface, parent, mutator_i
         _atomic_json(row_path, row)
         return row
 
+    if qualification["status"] == "terminal_unqualified" and not topology:
+        # A raw-audited G01 finite absence remains unknown and unjudged. Account
+        # the attempt, then continue BFS without coverage, corpus or SUT credit.
+        row.update(candidate_eligible=False, feedback_eligible=False, seal_eligible=False,
+                   corpus_offer={"accepted": False, "reason": "g01_relation_observation_incomplete"})
+        feedback.record(dict(row, evidence_errors=["g01_relation_observation_incomplete"]))
+        scheduler.advance_feedback(feedback)
+        _atomic_json(row_path, row)
+        return row
+
     if topology:
         # N-endpoint evidence has its own raw/environment/worker gates. A
         # successful inner result or caller-supplied qualification is not enough.

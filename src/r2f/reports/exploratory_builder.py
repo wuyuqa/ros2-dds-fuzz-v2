@@ -380,6 +380,11 @@ def qualify_f1_artifacts(root, row, cycle):
         origin = ((ISOLATED_RUNTIME if cycle.get('runtime_boundary') == 'isolated_netns' else DEFAULT_RUNTIME)
                   if cycle.get('runtime_formal') is True else 'injected_runtime')
         qualified = _qualification(origin, config, result, recalculated, output_root=case / 'runtime')
+        if (cycle.get('runtime_boundary') == 'isolated_netns'
+                and recalculated.get('observation_status') == 'unknown_no_relation_effect_proof'):
+            from r2f.reports.run_report import g01_unknown_continuation
+            if g01_unknown_continuation(config, result, row, qualified, case / 'runtime'):
+                qualified['continuation_eligible'] = True
         references[str(result_path.relative_to(root))] = canonical_hash(result)
         if row.get('raw_path'):
             raw = _path(root, row['raw_path'])
@@ -448,7 +453,8 @@ def persist_f1_exploratory_report(output_dir, cycle, registry, *, artifact_root=
             eligible.append(row)
         else:
             exclusions.append({'cell_id': row.get('cell_id'), 'reason': 'f1_execution_not_qualified'})
-        if row.get('actual_run') is True and not qualified:
+        if (row.get('actual_run') is True and not qualified
+                and proofs[row['cell_id']]['qualification'].get('continuation_eligible') is not True):
             build_errors.append(str(row['cell_id']) + ':f1_execution_not_qualified')
     report = {'schema_version': EXPLORATORY_SCHEMA, 'campaign_kind': 'exploratory',
               'run_id': cycle['run_id'], 'profile': deepcopy(cycle['profile']),
