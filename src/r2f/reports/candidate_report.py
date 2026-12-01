@@ -218,7 +218,8 @@ def candidate_ledger(rows, instrumentation_summary=None):
 
 
 EXPLORATORY_INPUT_KEYS = ("surface_ids", "boundary_class", "state_edge", "mutation_plan",
-                           "profile_id", "seed_id", "parent_content_sha256")
+                           "profile_id", "seed_id", "parent_content_sha256",
+                           "sut_support", "attribution_upgrade", "candidate_eligible")
 
 
 def _exploratory_evidence(row):

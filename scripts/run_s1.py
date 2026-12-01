@@ -50,6 +50,12 @@ def main(argv=None):
                         help="explicit cumulative exploratory selection cap (default: profile budget)")
     parser.add_argument("--resume-from", type=Path,
                         help="saved checkpoint.json or its output directory; old evidence stays read-only")
+    parser.add_argument("--confirm-repeats", type=int,
+                        help="deprecated inline repeat count; only 0 is accepted; use canonical replay")
+    parser.add_argument("--stop-on-candidate", action="store_true", default=None,
+                        help="stop the cycle once a supported candidate is named")
+    parser.add_argument("--stop-on-anomaly", action="store_true",
+                        help="stop the cycle on the first named SUT anomaly, even if unsupported")
     parser.add_argument("--feedback-aggregate", type=Path,
                         help="optional terminal cross-run feedback accounting; frozen single-target/rule scope only; never changes BFS eligibility")
     args = vars(parser.parse_args(argv))
@@ -78,10 +84,15 @@ def main(argv=None):
     resume_path = args.pop("resume_from")
     scheduler_policy = args.pop("scheduler_policy")
     feedback_aggregate = args.pop("feedback_aggregate")
+    confirm_repeats = args.pop("confirm_repeats")
+    stop_on_candidate = args.pop("stop_on_candidate")
+    stop_on_anomaly = args.pop("stop_on_anomaly")
     if feedback_aggregate is not None and not profile_path:
         parser.error("--feedback-aggregate is only valid with --exploratory-profile")
     if scheduler_policy is not None and not profile_path:
         parser.error("--scheduler-policy is only valid with --exploratory-profile")
+    if (confirm_repeats is not None or stop_on_anomaly) and not profile_path:
+        parser.error("--confirm-repeats/--stop-on-anomaly require --exploratory-profile")
     if resume_path and not profile_path:
         parser.error("--resume-from requires --exploratory-profile and --cycle-id")
     if profile_path:
@@ -141,11 +152,15 @@ def main(argv=None):
             scheduler=scheduler, profile=profile, execute=args["execute"],
             runtime=runtime, continuation=continuation, checkpoint_hook=checkpoint_hook,
             run_id=args["run_id"], max_inputs=args["max_inputs"], domain_id=args["domain_id"],
-            runtime_boundary=runtime_boundary, feedback_aggregate=feedback_aggregate)
+            runtime_boundary=runtime_boundary, feedback_aggregate=feedback_aggregate,
+            stop_on_candidate=stop_on_candidate, stop_on_anomaly=stop_on_anomaly,
+            candidate_confirm_repeats=confirm_repeats)
         output = {"run_id": result["run_id"], "cycle_path": str(Path(args["output_dir"]).resolve() / "cycle.json"),
                   "execution_stage": result["rows"][0].get("execution_stage") if result["rows"] else None,
                   "runtime_boundary": result.get("runtime_boundary", runtime_boundary),
-                  "runtime_formal": result.get("runtime_formal", False)}
+                  "runtime_formal": result.get("runtime_formal", False),
+                  "stop_reason": result.get("stop_reason"),
+                  "candidate_stop": result.get("candidate_stop")}
         if "search_summary" in result:
             output["search_summary"] = result["search_summary"]
         if "feedback_aggregate" in result:

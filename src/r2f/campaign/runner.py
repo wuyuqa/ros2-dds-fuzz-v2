@@ -1477,7 +1477,8 @@ def _persist_topology_exploratory_report(output_dir, cycle, registry):
                            "target_sha256": canonical_hash(target.to_dict())},
               "required_catalog_sha256": required_catalog_hash(), "rows": cycle["rows"],
               "budget": cycle["budget"], "last_state": cycle["last_state"], "abort": cycle["abort"],
-              **{key: deepcopy(cycle[key]) for key in ("cycle_budget", "resume_origin", "row_sequences")
+              **{key: deepcopy(cycle[key]) for key in ("cycle_budget", "resume_origin", "row_sequences",
+                                                      "candidate_stop")
                  if key in cycle},
               "runtime_boundary": cycle["runtime_boundary"], "runtime_formal": cycle["runtime_formal"],
               "control_references": [], "review_records": []}
@@ -1624,7 +1625,9 @@ def run_exploratory_cycle(output_dir, *, corpus, feedback, scheduler, profile, r
                           domain_id=173, continuation=None, checkpoint_hook=None,
                           runtime_boundary=HOST_RUNTIME, feedback_aggregate=None,
                           auto_replay=None, replay_runtime=None, recipe_releases=None,
-                          expected_source_manifest=None):
+                          expected_source_manifest=None, stop_on_candidate=None,
+                          stop_on_anomaly=None, candidate_confirm_repeats=None,
+                          candidate_stop_on_candidate=None, max_seconds=None):
     """Run one bounded feedback-driven exploratory cycle.
 
     ``execute=False`` performs no runtime call: rows stay ``planned`` and no
@@ -1633,6 +1636,8 @@ def run_exploratory_cycle(output_dir, *, corpus, feedback, scheduler, profile, r
     same single digest it wrote to the capsule and runtime config.
     An optional expected_source_manifest pins the entire measured intake source;
     it does not replace the existing frozen-source or later drift checks.
+    max_inputs/max_seconds are absolute cumulative limits, including the
+    restored checkpoint's counters/time; overrides leave profile identity intact.
     auto_replay/replay_runtime use the same bounded policy as run_campaign,
     after both original report and terminal cycle have been sealed.
     """
@@ -1663,13 +1668,22 @@ def run_exploratory_cycle(output_dir, *, corpus, feedback, scheduler, profile, r
                 validate_route_entry(entry, profile=profile)
         except ValueError as exc:
             raise ExploratoryCycleError(str(exc)) from exc
+    from .sut_support import policy_from as _candidate_policy
+    try:
+        candidate_policy = _candidate_policy(profile,
+            confirm_repeats=candidate_confirm_repeats,
+            stop_on_candidate=(stop_on_candidate if candidate_stop_on_candidate is None
+                               else candidate_stop_on_candidate))
+    except ValueError as exc:
+        raise ExploratoryCycleError(str(exc)) from exc
     declared_budget = profile.get("budget", {})
     if not isinstance(declared_budget, dict):
         raise ExploratoryCycleError("profile budget must be an object")
     max_inputs = declared_budget.get("max_inputs", 1) if max_inputs is None else max_inputs
     if type(max_inputs) is not int or max_inputs < 1:
         raise ExploratoryCycleError("max_inputs must be a positive integer")
-    max_seconds = declared_budget.get("max_seconds")
+    max_seconds = (declared_budget.get("max_seconds")
+                   if max_seconds is None else max_seconds)
     if max_seconds is not None and (type(max_seconds) not in (int, float)
             or not math.isfinite(max_seconds) or max_seconds <= 0):
         raise ExploratoryCycleError("budget.max_seconds must be finite and positive")
@@ -1726,6 +1740,7 @@ def run_exploratory_cycle(output_dir, *, corpus, feedback, scheduler, profile, r
         "required_matrix_changed": False, "maturity_denominator_changed": False,
         "execution_boundary": profile.get("execution_boundary"),
         "runtime_boundary": runtime_boundary,
+        "candidate_policy": deepcopy(candidate_policy),
     }
     _atomic_json(output_dir / "manifest.json", manifest)
 
@@ -1911,6 +1926,7 @@ def run_exploratory_cycle(output_dir, *, corpus, feedback, scheduler, profile, r
 
     abort = None
     stop_reason = None
+    candidate_stop = None
     if resume_uncertainty is not None:
         abort = {"reason_code": "resume_pending_execution_uncertain", "detail": resume_uncertainty,
                  "last_case_ref": deepcopy(last_case_ref)}
@@ -2173,9 +2189,6 @@ def run_exploratory_cycle(output_dir, *, corpus, feedback, scheduler, profile, r
             manifest["boundary_qualification"] = qualification
             _atomic_json(output_dir / "manifest.json", manifest)
             break
-        if row.get("abort_reason") == "cycle_deadline_reached":
-            stop_reason = "cycle_deadline_reached"
-            break
         # Latch the pre-submit drift failure: a subsequent source snapshot
         # returning to its old value cannot turn an aborted row into a live
         # cycle.  No runtime/execution receipt exists on this branch.
@@ -2185,6 +2198,19 @@ def run_exploratory_cycle(output_dir, *, corpus, feedback, scheduler, profile, r
                      "after_row_index": len(rows) - 1,
                      "detail": "source identity changed during the cycle"}
             stop_reason = abort["reason_code"]
+            break
+        if row.get("abort_reason") == "cycle_deadline_reached":
+            stop_reason = "cycle_deadline_reached"
+            break
+        # Findings never mask invalid execution, cleanup or source identity.
+        stop = _exploratory_candidate_stop(
+            row, stop_on_candidate=candidate_policy["stop_on_candidate"],
+            stop_on_anomaly=bool(stop_on_anomaly))
+        if stop is not None:
+            candidate_stop = stop
+            stop_reason = stop["stop_reason"]
+            # The terminal "final" checkpoint after the loop carries the stop
+            # reason; no extra phase (the checkpoint phase set is closed).
             break
 
     if not execute and stop_reason is None:
@@ -2218,6 +2244,7 @@ def run_exploratory_cycle(output_dir, *, corpus, feedback, scheduler, profile, r
         "last_state": last_state,
         "abort": abort,
         "stop_reason": stop_reason,
+        "candidate_stop": deepcopy(candidate_stop),
         "execute": bool(execute),
         "selection_log": scheduler.to_dict(),
         "feedback": feedback.to_dict(),
@@ -2464,6 +2491,25 @@ def _build_case_plan(entry, target, contract, surface, parent, mutator_id,
             "chain_length": chain_length, "sampling_filtered": sampling_filtered,
             "adapted_parent": adapted_parent, "mutator_id": mutator_id,
             "topology_generation": topology_generation if topology else None}
+
+
+def _exploratory_candidate_stop(row, *, stop_on_candidate, stop_on_anomaly):
+    """Named stop decision; never a silent truncation of the cycle."""
+    if (row.get("execution_stage") == "judged" and row.get("actual_run") is True
+            and row.get("oracle_verdict") == "fail"
+            and row.get("arm") == "mutated" and not row.get("control_kind")
+            and row.get("triage_disposition") in {"candidate", "deferred"}
+            and row.get("responsibility_layer") in {"sut", "observation"}):
+        if (stop_on_candidate and row.get("triage_disposition") == "candidate"
+                and row.get("candidate_eligible") is True):
+            return {"stop_reason": "candidate_found", "cell_id": row.get("cell_id"),
+                    "triage_disposition": row.get("triage_disposition"),
+                    "scope": "exploratory candidate only; confirmation/review still required"}
+        if stop_on_anomaly:
+            return {"stop_reason": "anomaly_found", "cell_id": row.get("cell_id"),
+                    "triage_disposition": row.get("triage_disposition"),
+                    "scope": "named anomaly; not a confirmed SUT defect"}
+    return None
 
 
 def _generate_case(sequence, entry, target, contract, surface, parent, mutator_id,
@@ -2857,6 +2903,23 @@ def _generate_case(sequence, entry, target, contract, surface, parent, mutator_i
         "evidence_origin": _evidence_origin(runtime_result, runtime=runtime,
                                             runtime_boundary=runtime_boundary),
     })
+    if (not topology and target_id != G01_TARGET
+            and row.get("execution_stage") == "judged" and isinstance(row.get("oracle"), dict)):
+        # Canonical fact->triage projection for executed exploratory rows.  The
+        # required campaign already attributes judged rows. F1 anomalies need
+        # the same named disposition/provenance; observed ledger entries alone
+        # are not SUT candidates. G01/topology retain their own assessments.
+        from .sut_support import provenance as support_provenance
+        row.setdefault("expected_effect_set", target.expected_effect_set)
+        existing_provenance = row.get("provenance")
+        row["provenance"] = {
+            **(existing_provenance if isinstance(existing_provenance, dict) else {}),
+            **support_provenance(row, observation_path="exploratory_public_carrier"),
+        }
+        row.update(attribute(row, row.get("typed_facts") or {}, row["oracle"]))
+        # Only canonical controls/provenance can support SUT attribution.
+        # A repeated fail or a self-reported origin label grants no upgrade.
+        row["candidate_eligible"] = row.get("triage_disposition") == "candidate"
     from .tool_failures import attempt_receipt
     try:
         result_reference = {"path": str(result_path), "sha256": raw_sha256(result_path),

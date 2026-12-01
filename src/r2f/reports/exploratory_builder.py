@@ -362,7 +362,8 @@ def persist_f1_exploratory_report(output_dir, cycle, registry, *, artifact_root=
                            'target_sha256': canonical_hash(target_model)},
               'required_catalog_sha256': required_catalog_hash(), 'rows': rows,
               'budget': cycle['budget'], 'last_state': cycle['last_state'], 'abort': cycle['abort'],
-              **({key: deepcopy(cycle[key]) for key in ('cycle_budget', 'resume_origin', 'row_sequences')
+              **({key: deepcopy(cycle[key]) for key in ('cycle_budget', 'resume_origin', 'row_sequences',
+                                                        'candidate_stop')
                   if key in cycle}),
               'runtime_boundary': cycle['runtime_boundary'], 'runtime_formal': cycle['runtime_formal'],
               'control_references': [], 'review_records': [],

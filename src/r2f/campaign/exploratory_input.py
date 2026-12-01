@@ -67,7 +67,7 @@ PROFILE_METADATA_FIELDS = frozenset({
     'declared_seed_specs_union', 'pending_seed_ids', 'pending_surfaces',
     'sampling_kinds', 'sampling_weight', 'chain_length',
     'activation', 'cycle_id', 'runner_slice', 'mutator_whitelist',
-    'search', 'scheduler_policy', 'topology_search',
+    'search', 'scheduler_policy', 'topology_search', 'candidate_policy',
 })
 
 
@@ -110,6 +110,9 @@ def validate_search_profile(profile):
 def validate_profile_fields(profile):
     """Reject misspellings/unsupported runtime knobs, rather than ignore them."""
     validate_search_profile(profile)
+    if 'candidate_policy' in profile:
+        from .sut_support import validate_policy
+        validate_policy(profile['candidate_policy'])
     from r2f.modules.s1.topology_targets import TOPOLOGY_CAPABILITY, TOPOLOGY_TARGET
     if profile.get('runtime_capability') == TOPOLOGY_CAPABILITY or (
             isinstance(profile.get('target_ids'), list) and TOPOLOGY_TARGET in profile['target_ids']):
@@ -342,6 +345,9 @@ def validate_topology_profile(profile):
         raise ValueError('unsupported topology profile field:' + ','.join(sorted(unknown)))
     if profile.get('runtime_capability') != TOPOLOGY_CAPABILITY:
         raise ValueError('topology_runtime_capability_required')
+    if 'candidate_policy' in profile:
+        from .sut_support import validate_policy
+        validate_policy(profile['candidate_policy'])
     required = {'schema_version': 'r2f.s1-fuzz-profile/v1', 'campaign_kind': 'exploratory',
                 'activation': 'F2', 'enabled': False, 'required_catalog_included': False,
                 'target_ids': [TOPOLOGY_TARGET], 'surfaces': [TOPOLOGY_SURFACE],
