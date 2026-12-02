@@ -25,17 +25,28 @@ def _read(path):
     return value
 
 
-def _qualify_no_effective_rejection(root, row, cycle):
+def _is_f2_generation_rejection(row):
+    from r2f.campaign.exploratory_input import F2_WINDOWS_TARGET
+    reason = row.get('reason_code')
+    return (row.get('target_id') == F2_WINDOWS_TARGET
+            and row.get('mutation_plan') is None
+            and isinstance(reason, str) and reason.startswith('f2_input_rejected:'))
+
+
+def _qualify_static_rejection(root, row, cycle):
     """Regenerate a pure proposal rejection before bypassing execution gates."""
     from r2f.campaign.checkpoint import _identity, _validate_corpus_binding
     from r2f.campaign.corpus import Corpus
     from r2f.campaign.scheduler import validated_feedback
     from r2f.campaign.scheduler import ExploratoryScheduler
     from r2f.campaign.search_frontier import InputSearchFrontier, derived_record
-    from r2f.campaign.runner import _build_case_plan, _derive_rng_seed, _NoEffectiveInputRejection
+    from r2f.campaign.runner import (_build_case_plan, _derive_rng_seed,
+                                     _NoEffectiveInputRejection, _F2InputRejection)
     from r2f.reports.run_report import _path
     case = root / 'cases' / row['cell_id']
-    if {p.name for p in case.iterdir()} != {'row.json', 'mutation_plan.json'}:
+    preplan_rejection = _is_f2_generation_rejection(row)
+    expected_files = {'row.json'} if preplan_rejection else {'row.json', 'mutation_plan.json'}
+    if {p.name for p in case.iterdir()} != expected_files:
         raise ValueError('f1_rejected_proposal_has_runtime_artifacts')
     original = _read(_path(root, str(case / 'row.json')))
     producer = deepcopy(row)
@@ -44,16 +55,23 @@ def _qualify_no_effective_rejection(root, row, cycle):
     _same(original, producer, 'f1_persisted_rejected_row_mismatch')
     if (row.get('actual_run') is not False or row.get('execution_stage') != 'planned'
             or row.get('oracle_verdict') != 'not_applicable'
-            or row.get('reason_code') != 'no_effective_input'
+            or (not preplan_rejection and row.get('reason_code') != 'no_effective_input')
             or row.get('generation_status') != 'rejected'
             or row.get('input_layer_receipts') != []
-            or row.get('candidate_eligible') is not False or row.get('feedback_eligible') is not False
+            or row.get('candidate_eligible', False if preplan_rejection else None) is not False
+            or row.get('feedback_eligible', False if preplan_rejection else None) is not False
             or any(row.get(k) is not None for k in (
                 'raw_path', 'raw_sha256', 'runtime_result_path', 'replay_path', 'runtime_config_path',
                 'mutation_receipt', 'runtime_execution_metadata', 'effective_input', 'effective_input_sha256'))
             or any(row.get(k) is True for k in ('workspace_executed', 'hit', 'effect_observed', 'seal_eligible'))):
         raise ValueError('f1_rejected_proposal_claims_execution')
-    plan = _read(_path(root, str(case / 'mutation_plan.json')))
+    plan = None if preplan_rejection else _read(_path(root, str(case / 'mutation_plan.json')))
+    if preplan_rejection:
+        if row.get('arm') != 'mutated' or row.get('control_kind') is not None:
+            raise ValueError('f2_rejection_control_claim_invalid')
+        _same(producer.get('binding'), {'status': 'not_executed',
+              'detail': row['reason_code'], 'silent_normalization': False},
+              'f2_rejection_binding_mismatch')
     from r2f.campaign.runner import G01_TARGET
     relation = row['target_id'] == G01_TARGET
     _same(plan, row.get('rejected_mutation_plan' if relation else 'mutation_plan'),
@@ -65,6 +83,15 @@ def _qualify_no_effective_rejection(root, row, cycle):
     profile = cycle['profile']
     identities = {c.get('cycle_id') for c in profile.get('cycles', [])
                   if c.get('target_id') == row['target_id']}
+    corpus_path = _path(root, 'corpus.json')
+    corpus_doc = _read(corpus_path)
+    if len(identities) > 1:
+        records = corpus_doc.get('entries')
+        if not isinstance(records, list) or any(not isinstance(r, dict) for r in records):
+            raise ValueError('f1_rejection_corpus_invalid')
+        # F2 E02/E03 share a target. Resolve their cycle from the fixed seed
+        # records, then authenticate those records against the chosen profile.
+        identities &= {r.get('cycle_id') for r in records if r.get('pinned_seed')}
     if len(identities) != 1:
         raise ValueError('f1_rejection_cycle_ambiguous')
     identity, seeds, registry = _identity(profile, identities.pop(), cycle['source_manifest'])
@@ -76,7 +103,7 @@ def _qualify_no_effective_rejection(root, row, cycle):
         frontier = InputSearchFrontier.from_dict(saved.get('frontier'))
         frontier.validate_model(profile=profile, seeds=seeds, registry=registry)
         parents = {k: deepcopy(v['entry']) for k, v in frontier.nodes.items()}
-    corpus = Corpus.from_dict(_read(_path(root, 'corpus.json')), model_parents=parents)
+    corpus = Corpus.from_dict(corpus_doc, model_parents=parents)
     _validate_corpus_binding(corpus, identity, seeds, registry)
     feedback = validated_feedback(_read(_path(root, 'feedback.json'))['events'])
     scheduler = ExploratoryScheduler.from_dict(saved, corpus, feedback, model_parents=parents)
@@ -108,7 +135,12 @@ def _qualify_no_effective_rejection(root, row, cycle):
     try:
         _build_case_plan(entry, target, contract, surface, entry['final_config'],
                          mutator, profile, rng_seed, selection)
+    except _F2InputRejection as exc:
+        if not preplan_rejection or str(exc) != row['reason_code']:
+            raise ValueError('f2_rejection_reason_mismatch') from exc
     except _NoEffectiveInputRejection as exc:
+        if preplan_rejection:
+            raise ValueError('f2_rejection_kind_mismatch') from exc
         _same(exc.plan.to_dict(), plan, 'f1_rejected_proposal_not_model_generatable')
         if str(exc) != row.get('no_effective_input_reason'):
             raise ValueError('f1_rejection_reason_mismatch')
@@ -116,12 +148,15 @@ def _qualify_no_effective_rejection(root, row, cycle):
               'f1_rejection_content_mismatch')
     else:
         raise ValueError('f1_proposal_not_a_generation_rejection')
-    for key, expected in (('target_id', target.target_id), ('target_revision', target.target_revision),
-                          ('profile_id', profile['profile_id']), ('rmw', entry['rmw']),
-                          ('parent_content_sha256', entry['content_sha256'])):
+    expected_identity = {'target_id': target.target_id, 'target_revision': target.target_revision,
+                         'profile_id': profile['profile_id'], 'rmw': entry['rmw']}
+    if not preplan_rejection:
+        expected_identity['parent_content_sha256'] = entry['content_sha256']
+    for key, expected in expected_identity.items():
         _same(row.get(key), expected, 'f1_rejection_identity_mismatch:' + key)
-    refs = (case / 'row.json', case / 'mutation_plan.json', scheduler_path,
-            _path(root, 'corpus.json'), _path(root, 'feedback.json'))
+    refs = (case / 'row.json', scheduler_path, corpus_path, _path(root, 'feedback.json'))
+    if not preplan_rejection:
+        refs += (case / 'mutation_plan.json',)
     return {str(p.relative_to(root)): canonical_hash(_read(p)) for p in refs}
 
 
@@ -285,9 +320,9 @@ def qualify_f1_artifacts(root, row, cycle):
     no_execution = {'real_ros_execution': False, 'real_runtime_attempt': False,
                     'qualification_errors': ['f1_not_executed']}
     from r2f.campaign.runner import G01_TARGET
-    if (row.get('reason_code') == 'no_effective_input'
+    if (row.get('reason_code') == 'no_effective_input' or _is_f2_generation_rejection(row)
             or row.get('target_id') == G01_TARGET and row.get('mutation_plan') is None):
-        references = _qualify_no_effective_rejection(root, row, cycle)
+        references = _qualify_static_rejection(root, row, cycle)
         return {'binding': deepcopy(row.get('binding')), 'qualification': no_execution,
                 'artifact_references': references}
     if row.get('mutation_plan') is None:
@@ -393,8 +428,8 @@ def qualify_f1_artifacts(root, row, cycle):
             if g01_unknown_continuation(config, result, row, qualified, case / 'runtime'):
                 qualified['continuation_eligible'] = True
         if cycle.get('runtime_boundary') == 'isolated_netns' and recalculated.get('mutation_ineffective') is True:
-            from r2f.reports.run_report import recovery_nohit_continuation
-            if recovery_nohit_continuation(config, result, row, qualified, case / 'runtime'):
+            from r2f.reports.run_report import exploratory_nohit_continuation
+            if exploratory_nohit_continuation(config, result, row, qualified, case / 'runtime'):
                 qualified['continuation_eligible'] = True
         references[str(result_path.relative_to(root))] = canonical_hash(result)
         if row.get('raw_path'):

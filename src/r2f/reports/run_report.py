@@ -137,11 +137,12 @@ def g01_unknown_continuation(config, result, row, qualified, output_root):
     return True
 
 
-def recovery_nohit_continuation(config, result, row, qualified, output_root):
-    """Retain an audited zero-hit recovery attempt without granting SUT credit."""
-    from r2f.modules.s1.targets import F2_WINDOWS_TARGET
-    if (config.get("target_id") not in {"discovery.interruption_recovery.fuzz_v1", F2_WINDOWS_TARGET}
-            or row.get("mutation_ineffective") is not True):
+def exploratory_nohit_continuation(config, result, row, qualified, output_root):
+    """Retain an audited zero-hit F1/F2 attempt without granting SUT credit."""
+    from r2f.modules.s1.targets import EXPLORATORY_RUNTIME_TARGET, F2_WINDOWS_TARGET
+    target_id = config.get("target_id")
+    supported = EXPLORATORY_RUNTIME_TARGET.get(target_id) is not None or target_id == F2_WINDOWS_TARGET
+    if not supported or row.get("mutation_ineffective") is not True:
         return False
     if (qualified.get("qualification_errors") != ["real_judged_execution_missing"]
             or qualified.get("real_ros_execution") is not False
@@ -149,12 +150,12 @@ def recovery_nohit_continuation(config, result, row, qualified, output_root):
             or (qualified.get("boundary_audit") or {}).get("valid") is not True
             or any(row.get(k) is not False for k in
                    ("candidate_eligible", "feedback_eligible", "seal_eligible"))):
-        raise ValueError("recovery_nohit_terminal_strict_gates_failed")
+        raise ValueError("exploratory_nohit_terminal_strict_gates_failed")
     from r2f.campaign.replay import _registered_target
     capsule = ReplayCapsule.from_dict(json.loads((Path(output_root).parent / "capsule.json").read_text()))
     for key in ("source_manifest", "scenario", "effective_input", "effective_input_sha256", "mutation_plan"):
         if canonical_hash(config.get(key)) != canonical_hash(capsule.input.get(key)):
-            raise ValueError("recovery_nohit_terminal_capsule_config_differs:" + key)
+            raise ValueError("exploratory_nohit_terminal_capsule_config_differs:" + key)
     _, services, _ = _registered_target(capsule)
     scenario = Scenario.from_dict(capsule.input["scenario"])
     expected = ingest_execution(scenario, config, result, capsule, services=services)
@@ -163,7 +164,7 @@ def recovery_nohit_continuation(config, result, row, qualified, output_root):
                 "raw_path", "raw_sha256", "runtime_status", "runtime_reason",
                 "runtime_execution_metadata", "source_manifest", "mutation_ineffective"):
         if canonical_hash(row.get(key)) != canonical_hash(expected.get(key)):
-            raise ValueError("recovery_nohit_terminal_recomputed_ingest_differs:" + key)
+            raise ValueError("exploratory_nohit_terminal_recomputed_ingest_differs:" + key)
     facts = expected.get("typed_facts") or {}
     receipt, oracle = result.get("mutation_receipt") or {}, expected.get("oracle") or {}
     diagnostic = services.oracle.evaluate(scenario, facts)
@@ -179,7 +180,7 @@ def recovery_nohit_continuation(config, result, row, qualified, output_root):
             or not all(receipt.get(k) is True for k in
                        ("planned", "submitted", "carrier_admitted", "configured", "applied"))
             or any(receipt.get(k) is not False for k in ("hit", "effect_observed"))):
-        raise ValueError("recovery_nohit_terminal_observation_not_established")
+        raise ValueError("exploratory_nohit_terminal_observation_not_established")
     return True
 
 
@@ -241,9 +242,9 @@ def execution_boundary_qualification(runtime_boundary=None, *, config=None, resu
             errors.append("g01_unknown_terminal_invalid:" + str(exc))
     elif row.get("mutation_ineffective") is True:
         try:
-            terminal = recovery_nohit_continuation(config, result, row, qualified, output_root)
+            terminal = exploratory_nohit_continuation(config, result, row, qualified, output_root)
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            errors.append("recovery_nohit_terminal_invalid:" + str(exc))
+            errors.append("exploratory_nohit_terminal_invalid:" + str(exc))
     return {"status": "terminal_unqualified" if terminal else ("qualified" if not errors else "invalid"),
             "continuation_eligible": terminal,
             "reason_code": "boundary_execution_qualified" if not errors else errors[0],
@@ -274,8 +275,10 @@ def boundary_qualification_for_row(root, row, report):
     # No artifact root is needed to describe a genuinely unexecuted plan.
     if result is None:
         from r2f.campaign.runner import G01_TARGET, _F1_CYCLE_TARGETS, _F2_CYCLE_TARGETS
+        from r2f.reports.exploratory_builder import _is_f2_generation_rejection
         if (row.get("target_id") in _F1_CYCLE_TARGETS | _F2_CYCLE_TARGETS
                 and row.get("reason_code") == "no_effective_input"
+                or _is_f2_generation_rejection(row)
                 or row.get("target_id") == G01_TARGET and row.get("mutation_plan") is None):
             # Generation guards have no runtime to qualify. Regenerate the
             # refused proposal before retaining a no-execution ledger entry.
@@ -1684,7 +1687,8 @@ def _verify_exploratory_row(root, row, report, errors, *, qualification_reuse=No
                 _verify_topology_model_terminal(root, row, report)
             return True
         from r2f.campaign.runner import G01_TARGET
-        if (row.get('reason_code') == 'no_effective_input'
+        from r2f.reports.exploratory_builder import _is_f2_generation_rejection
+        if (row.get('reason_code') == 'no_effective_input' or _is_f2_generation_rejection(row)
                 or row['target_id'] == G01_TARGET and row.get('mutation_plan') is None):
             # This exception is granted by reopened, regenerated artifacts, not
             # by planned/rejected labels. It confers no execution qualification.
