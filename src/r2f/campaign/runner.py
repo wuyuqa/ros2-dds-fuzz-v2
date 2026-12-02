@@ -15,7 +15,7 @@ from r2f.modules.s1.module import register
 from r2f.modules.s1.targets import EXECUTION_ORDER
 from r2f.reports.candidate_report import candidate_ledger, _write_immutable_json
 from r2f.reports.run_report import (
-    audit_report, identity_hashes, report_digest, write_json,
+    audit_report, identity_hashes, report_digest, summarize_outcomes, write_json,
     boundary_qualification_for_row, execution_boundary_qualification,
 )
 from .identity import runtime_config, semantic_input, source_manifest
@@ -230,13 +230,17 @@ def _persist(output_dir, report):
     _write_immutable_json(audit_input, report)
     report["seal"] = audit_report(audit_input)
     _write_immutable_json(report_path, report)
+    outcomes = summarize_outcomes(report["rows"])
     lines = [f"# Campaign {report['run_id']}", "", f"Target: {report['target_id']} revision {report['target_revision']}",
              f"Per-target seal: {report['seal']['sealed']}", "Full S1 required denominator: 72; this report does not establish full S1 maturity.",
-             f"Natural candidates: {ledger['natural_candidate_count']}; confirmed: {ledger['confirmed_candidates']}", "",
+             f"Natural candidates: {ledger['natural_candidate_count']}; confirmed: {ledger['confirmed_candidates']}",
+             f"Reported rows: actual_run={outcomes['actual_run_rows']}; nonactual={outcomes['nonactual_rows']}",
+             f"Primary verdicts (actual_run rows): {json.dumps(outcomes['primary_oracle_counts'], sort_keys=True)}",
+             f"Final triage (actual_run rows): {json.dumps(outcomes['final_triage_counts'], sort_keys=True)}", "",
              ledger.get("zero_candidate_explanation") or "Candidate dispositions are retained in candidate_ledger.json.", "",
-             "| Cell | Stage | Primary verdict | Reason |", "|---|---|---|---|"]
+             "| Cell | Stage | Primary verdict | Final triage | Reason |", "|---|---|---|---|---|"]
     for row in report["rows"]:
-        lines.append(f"| {row['cell_id']} | {row['execution_stage']} | {row['oracle_verdict']} | {row.get('abort_reason') or row.get('reason_code', '')} |")
+        lines.append(f"| {row['cell_id']} | {row['execution_stage']} | {row['oracle_verdict']} | {row.get('triage_disposition') or 'unreported'} | {row.get('abort_reason') or row.get('reason_code', '')} |")
     lines += ["", "Seal errors:"] + [f"- {error}" for error in report["seal"]["errors"]]
     with (output_dir / "report.md").open("x") as stream:
         stream.write("\n".join(lines) + "\n")

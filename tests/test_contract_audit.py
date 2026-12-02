@@ -137,6 +137,17 @@ class AuditContracts(unittest.TestCase):
             with self.subTest(reason=reason):
                 self.assertEqual(attribute_responsibility(dict(base, **changes)).reason_code, reason)
 
+    def test_complete_window_with_unevaluable_effect_is_not_window_incomplete(self):
+        data = dict(executed(self.raw), environment_healthy=True, preconditions_reached=True,
+                    identity_complete=True, endpoint_identity="writer-1/reader-1", window_complete=True,
+                    expected_effect_evaluable=False, expected_effect_set=scenario().target.expected_effect_set)
+        data["mutation_receipt"]["effect_observed"] = False
+        self.assertEqual(attribute_responsibility(data).to_dict(), {
+            "triage_disposition": "deferred", "responsibility_layer": "observation",
+            "reason_code": "effect_evidence_incomplete"})
+        data["window_complete"] = False
+        self.assertEqual(attribute_responsibility(data).reason_code, "window_incomplete")
+
     def test_controls_and_unknown_gate(self):
         row = dict(executed(self.raw, "baseline"), control_kind="health")
         self.assertTrue(validate_control(row))

@@ -17,6 +17,26 @@ from r2f.campaign.triage import unknown_gate
 from r2f.modules.s1.targets import RMWS, EXECUTION_ORDER
 
 
+def summarize_outcomes(rows):
+    """Display reported outcomes separately; counts grant no execution qualification."""
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        return {"scope": "reported_rows", "status": "unavailable",
+                "reason_code": "report_rows_invalid"}
+    actual = [row for row in rows if row.get("actual_run") is True]
+    nonactual = [row for row in rows if row.get("actual_run") is not True]
+
+    def counts(subset, field):
+        labels = [row.get(field) for row in subset]
+        return dict(Counter(value if isinstance(value, str) and value else "unreported"
+                            for value in labels))
+
+    return {"scope": "reported_rows", "actual_run_rows": len(actual), "nonactual_rows": len(nonactual),
+            "primary_oracle_counts": counts(actual, "oracle_verdict"),
+            "final_triage_counts": counts(actual, "triage_disposition"),
+            "actual_reason_counts": counts(actual, "reason_code"),
+            "nonactual_reason_counts": counts(nonactual, "reason_code")}
+
+
 def write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -437,6 +457,7 @@ def audit_report(report_path, *, human_authority=None):
 
 
 def _with_s1_coverage(path, report, result):
+    result["outcome_summary"] = summarize_outcomes(report.get("rows", []))
     try:
         result["s1_coverage"] = _s1_coverage_fields(path, report, result)
     except (OSError, ValueError, TypeError, KeyError) as exc:

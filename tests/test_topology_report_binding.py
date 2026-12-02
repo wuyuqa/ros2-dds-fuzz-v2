@@ -136,6 +136,9 @@ def test_four_rows_two_model_rejects_two_mock_actual_unknown(four_rows):
     assert result['evidence_valid'], result['errors']
     assert result['rows_verified'] == result['rows_total'] == 4
     assert result['unknown_count'] == 2
+    assert result['outcome_summary']['actual_run_rows'] == 2
+    assert result['outcome_summary']['nonactual_rows'] == 2
+    assert result['outcome_summary']['primary_oracle_counts'] == {'unknown': 2}
     assert not result['all_oracles_pass'] and not result['sealed']
     assert result['seal'] == 'not_applicable_exploratory'
     assert read(four_rows[0] / result['candidate_ledger'])['natural_candidate_count'] == 0

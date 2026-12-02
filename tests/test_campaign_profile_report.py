@@ -105,6 +105,12 @@ def test_runner_persists_profile_facts_and_keeps_fixture_out_of_seal(tmp_path, p
     assert facts['execution_identity']['run_id'] == report['run_id']
     saved = json.loads((tmp_path / 'campaign' / 'report.json').read_text())
     assert saved['rows'][0]['instrumentation_observation'] == intake
+    summary = saved['seal']['outcome_summary']
+    assert summary['actual_run_rows'] == 1
+    text = (tmp_path / 'campaign' / 'report.md').read_text()
+    assert 'Primary verdicts (actual_run rows):' in text
+    assert 'Final triage (actual_run rows):' in text
+    assert '| Cell | Stage | Primary verdict | Final triage | Reason |' in text
     assert report['full_scope_required_cells'] == 72
     assert report['formal_runtime'] is False and report['seal']['sealed'] is False
     original = Path(row['raw_path']).read_bytes()

@@ -29,6 +29,8 @@ def test_resumed_report_separates_cumulative_budget_from_new_rows(tmp_path):
     assert report['budget']['executed'] == 3
     assert report['cycle_budget']['executed'] == 2
     assert len(report['rows']) == 2
+    assert report['audit']['outcome_summary']['actual_run_rows'] == 2
+    assert report['audit']['outcome_summary']['nonactual_rows'] == 0
     assert report['resume_origin']['checkpoint_sha256']
     errors = []
     reports._audit_exploratory_budget(report, report['rows'], errors, root=tmp_path / 'second')
