@@ -4,7 +4,7 @@
   "campaign_kind": "exploratory",
   "enabled": false,
   "seed_catalog_status": "authored_t02",
-  "description": "F1 single-window discovery drop/restore profile. One recovery cycle; runner support for the recovery slice is still pending, so live corpus construction is refused rather than emitting cases the endpoint-pair runner rejects.",
+  "description": "F1 short-window discovery drop/restore profile. E01 varies the interruption duration; optional process churn and publishing bursts require a separately budgeted input and are not forced into the short-window cycle.",
   "required_catalog_included": false,
   "target_ids": [
     "discovery.interruption_recovery.fuzz_v1"
@@ -68,7 +68,7 @@
           }
         }
       ],
-      "reader_recreate_in_window": true
+      "reader_recreate_in_window": false
     }
   ],
   "declared_seed_specs_union": [
@@ -83,7 +83,7 @@
     "rmw_cyclonedds_cpp",
     "rmw_fastrtps_cpp"
   ],
-  "execution_boundary": "offline per-cycle corpus construction and planning only; enabled=false by default; recovery cycle is runner-pending and refused for live build; real ROS/namespace/nft execution requires explicit owner GO and source/lock/domain checks",
+  "execution_boundary": "enabled=false by default; the canonical recovery runner supports explicit execution after owner GO and source/lock/domain checks; short-window zero-hit attempts retain not_applicable without SUT or seal credit",
   "budget": {
     "max_inputs": 24,
     "warmup_inputs": 2,
@@ -97,11 +97,6 @@
     "required": true,
     "policy": "per source+rmw+target contract+recipe"
   },
-  "reader_recreate_in_window": true,
-  "reader_recreate_at_fraction": 0.0,
-  "reader_recreate_count": 2,
-  "reader_recreate_interval_sec": 0.001,
-  "publish_burst_in_window": true,
-  "publish_burst_count": 32,
-  "publish_burst_interval_sec": 0.02
+  "reader_recreate_in_window": false,
+  "publish_burst_in_window": false
 }

@@ -1083,7 +1083,8 @@ def ingest_execution(scenario, config, runtime, capsule, *, services=None):
                            raw_path=runtime.get("raw_path"), raw_sha256=runtime.get("raw_sha256"),
                            runtime_execution_metadata=runtime.get("execution_metadata") or runtime.get("execution"),
                            observation_receipts=runtime.get("observation_receipts", []),
-                           environment=runtime.get("environment", {}))
+                           environment=runtime.get("environment", {}),
+                           candidate_eligible=False, feedback_eligible=False, seal_eligible=False)
                 return attach_candidate_assessment(row)
             record.advance(ExecutionStage.MUTATION_APPLIED, mutation_receipt=receipt.to_dict())
         if scenario.target_id == G01_TARGET and facts.get("relation_effect_observed") is not True:

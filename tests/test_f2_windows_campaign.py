@@ -342,3 +342,15 @@ def test_profile_cannot_register_out_of_range_window_templates(count):
     doc = narrowed('E03', count)
     with pytest.raises(ValueError, match='count'):
         corpus_from_profile(doc, cycle_id=doc['cycles'][0]['cycle_id'])
+
+
+def test_window_plans_use_the_same_independent_report_adapter(tmp_path):
+    from r2f.reports.run_report import audit_report
+    doc = narrowed()
+    result = cycle(tmp_path / 'window-report', doc)
+    report = json.loads(Path(result['report_path']).read_text())
+    assert report['producer_valid'], report['producer_validation_errors']
+    row = report['rows'][0]
+    assert report['artifact_qualifications'][row['cell_id']]['qualification']['real_ros_execution'] is False
+    assert row['binding']['status'] == 'preserved'
+    assert audit_report(result['report_path'])['evidence_valid']

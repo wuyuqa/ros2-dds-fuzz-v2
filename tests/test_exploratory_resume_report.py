@@ -1,6 +1,5 @@
 """Offline raw-backed/report contracts; never starts ROS or grants live credit."""
 from copy import deepcopy
-from functools import partial
 import hashlib
 import json
 from pathlib import Path
@@ -81,9 +80,8 @@ def test_legacy_fresh_budget_contract_still_checks_actual_rows():
 def noop_report(tmp_path, request):
     # CP1 freezes the runtime boundary in cycle-input: select it at generation.
     boundary = getattr(request, 'param', 'host')
-    with patch.object(g01, 'run_exploratory_cycle',
-                      partial(g01.run_exploratory_cycle, runtime_boundary=boundary)):
-        cycle = g01.run(tmp_path / 'g01', bfs=True, maximum=4, execute=False)
+    cycle = g01.run(tmp_path / 'g01', bfs=True, maximum=4, execute=False,
+                    runtime_boundary=boundary)
     root = tmp_path / 'g01'
     report = json.loads((root / 'report.json').read_text())
     row = next(r for r in report['rows'] if r.get('rejected_mutation_plan'))

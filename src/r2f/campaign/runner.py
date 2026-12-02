@@ -2316,7 +2316,7 @@ def run_exploratory_cycle(output_dir, *, corpus, feedback, scheduler, profile, r
             record_packaging_failure(result, exc, output_dir / name)
     def persist_report():
         if (profile.get("runtime_capability") == TOPOLOGY_CAPABILITY
-                or set(profile["target_ids"]).issubset(_F1_CYCLE_TARGETS)):
+                or set(profile["target_ids"]).issubset(_F1_CYCLE_TARGETS | _F2_CYCLE_TARGETS)):
             path = _persist_exploratory_report(output_dir, result, registry)
             result["report_path"] = str(path)
             return path
@@ -3028,11 +3028,13 @@ def _generate_case(sequence, entry, target, contract, surface, parent, mutator_i
         return row
 
     if qualification["status"] == "terminal_unqualified" and not topology:
-        # A raw-audited G01 finite absence remains unknown and unjudged. Account
+        # Audited G01 finite absence and recovery nohit remain unjudged. Account
         # the attempt, then continue BFS without coverage, corpus or SUT credit.
+        reason = ("mutation_ineffective" if row.get("mutation_ineffective") is True
+                  else "g01_relation_observation_incomplete")
         row.update(candidate_eligible=False, feedback_eligible=False, seal_eligible=False,
-                   corpus_offer={"accepted": False, "reason": "g01_relation_observation_incomplete"})
-        feedback.record(dict(row, evidence_errors=["g01_relation_observation_incomplete"]))
+                   corpus_offer={"accepted": False, "reason": reason})
+        feedback.record(dict(row, evidence_errors=[reason]))
         scheduler.advance_feedback(feedback)
         _atomic_json(row_path, row)
         return row

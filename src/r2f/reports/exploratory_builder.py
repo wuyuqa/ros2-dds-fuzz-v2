@@ -25,7 +25,7 @@ def _read(path):
     return value
 
 
-def _qualify_g01_rejection(root, row, cycle):
+def _qualify_no_effective_rejection(root, row, cycle):
     """Regenerate a pure proposal rejection before bypassing execution gates."""
     from r2f.campaign.checkpoint import _identity, _validate_corpus_binding
     from r2f.campaign.corpus import Corpus
@@ -54,10 +54,14 @@ def _qualify_g01_rejection(root, row, cycle):
             or any(row.get(k) is True for k in ('workspace_executed', 'hit', 'effect_observed', 'seal_eligible'))):
         raise ValueError('f1_rejected_proposal_claims_execution')
     plan = _read(_path(root, str(case / 'mutation_plan.json')))
-    _same(plan, row.get('rejected_mutation_plan'), 'f1_rejected_plan_mismatch')
-    from r2f.core.mutation_plan import MutationPlan
-    if MutationPlan.from_dict(plan).plan_hash() != row.get('rejected_mutation_plan_sha256'):
-        raise ValueError('f1_rejected_plan_hash_mismatch')
+    from r2f.campaign.runner import G01_TARGET
+    relation = row['target_id'] == G01_TARGET
+    _same(plan, row.get('rejected_mutation_plan' if relation else 'mutation_plan'),
+          'f1_rejected_plan_mismatch')
+    if relation:
+        from r2f.core.mutation_plan import MutationPlan
+        if MutationPlan.from_dict(plan).plan_hash() != row.get('rejected_mutation_plan_sha256'):
+            raise ValueError('f1_rejected_plan_hash_mismatch')
     profile = cycle['profile']
     identities = {c.get('cycle_id') for c in profile.get('cycles', [])
                   if c.get('target_id') == row['target_id']}
@@ -269,26 +273,29 @@ def qualify_f1_artifacts(root, row, cycle):
     """
     from r2f.campaign.replay import _registered_target, _qualification, DEFAULT_RUNTIME, ISOLATED_RUNTIME
     from r2f.reports.run_report import _path
-    from r2f.campaign.runner import _F1_CYCLE_TARGETS
+    from r2f.campaign.runner import _F1_CYCLE_TARGETS, _F2_CYCLE_TARGETS
     root = Path(root).resolve()
     _verify_cycle_input(root, row, cycle)
     cell = row.get('cell_id')
     if not isinstance(cell, str) or cell in {'', '.', '..'} or Path(cell).name != cell or '\\' in cell:
         raise ValueError('f1_invalid_cell_id')
-    if row.get('target_id') not in _F1_CYCLE_TARGETS:
+    if row.get('target_id') not in _F1_CYCLE_TARGETS | _F2_CYCLE_TARGETS:
         raise ValueError('f1_unregistered_report_route')
     _same(row.get('run_id'), cycle.get('run_id'), 'f1_report_run_mismatch')
     no_execution = {'real_ros_execution': False, 'real_runtime_attempt': False,
                     'qualification_errors': ['f1_not_executed']}
+    from r2f.campaign.runner import G01_TARGET
+    if (row.get('reason_code') == 'no_effective_input'
+            or row.get('target_id') == G01_TARGET and row.get('mutation_plan') is None):
+        references = _qualify_no_effective_rejection(root, row, cycle)
+        return {'binding': deepcopy(row.get('binding')), 'qualification': no_execution,
+                'artifact_references': references}
     if row.get('mutation_plan') is None:
         if (row.get('generation_status') != 'rejected' or row.get('actual_run') is not False
                 or row.get('execution_stage') != 'planned'):
             raise ValueError('f1_missing_plan_not_generation_rejection')
-        from r2f.campaign.runner import G01_TARGET
-        references = (_qualify_g01_rejection(root, row, cycle)
-                      if row.get('target_id') == G01_TARGET else {})
         return {'binding': deepcopy(row.get('binding')), 'qualification': no_execution,
-                'artifact_references': references}
+                'artifact_references': {}}
     if 'source_manifest' in row:
         _same(row['source_manifest'], cycle.get('source_manifest'), 'f1_report_source_mismatch')
     case = root / 'cases' / cell
@@ -384,6 +391,10 @@ def qualify_f1_artifacts(root, row, cycle):
                 and recalculated.get('observation_status') == 'unknown_no_relation_effect_proof'):
             from r2f.reports.run_report import g01_unknown_continuation
             if g01_unknown_continuation(config, result, row, qualified, case / 'runtime'):
+                qualified['continuation_eligible'] = True
+        if cycle.get('runtime_boundary') == 'isolated_netns' and recalculated.get('mutation_ineffective') is True:
+            from r2f.reports.run_report import recovery_nohit_continuation
+            if recovery_nohit_continuation(config, result, row, qualified, case / 'runtime'):
                 qualified['continuation_eligible'] = True
         references[str(result_path.relative_to(root))] = canonical_hash(result)
         if row.get('raw_path'):
