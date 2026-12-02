@@ -4,7 +4,7 @@
   "campaign_kind": "exploratory",
   "enabled": false,
   "seed_catalog_status": "authored_t02",
-  "description": "Explicit P01+W02 two-layer endpoint mutation plans, one target per cycle. P01 selects the zero boundary from a nonzero authored parent; legacy finite witness semantics are unchanged. This is offline input composition, not runtime evidence.",
+  "description": "Explicit P01+W02 numeric M03 mutation routes from finite authored parents, one target per cycle. Legacy M01 finite witness semantics and no-op rejection are unchanged. This is offline input composition, not runtime evidence.",
   "required_catalog_included": false,
   "target_ids": [
     "discovery.late_endpoint.fuzz_v1",
@@ -18,14 +18,38 @@
     {
       "seed_id": "P01",
       "target_id": "discovery.late_endpoint.fuzz_v1",
-      "boundary_class": "zero",
-      "executable": true
+      "boundary_class": "finite",
+      "executable": true,
+      "mutation_routes": [
+        {
+          "surface_id": "P01",
+          "boundary_class": "finite",
+          "mutator_id": "M03"
+        },
+        {
+          "surface_id": "W02",
+          "boundary_class": "finite",
+          "mutator_id": "M03"
+        }
+      ]
     },
     {
       "seed_id": "W02",
       "target_id": "discovery.late_join_delivery.fuzz_v1",
       "boundary_class": "finite",
-      "executable": true
+      "executable": true,
+      "mutation_routes": [
+        {
+          "surface_id": "P01",
+          "boundary_class": "finite",
+          "mutator_id": "M03"
+        },
+        {
+          "surface_id": "W02",
+          "boundary_class": "finite",
+          "mutator_id": "M03"
+        }
+      ]
     }
   ],
   "pending_seed_ids": [
@@ -46,7 +70,8 @@
     ],
     "environment_surfaces": [],
     "max_environment_windows": 0,
-    "status": "offline_mutation_plan_only; two ordered content layers, no execution or hit claim"
+    "status": "offline_mutation_plan_only; two ordered content layers, no execution or hit claim",
+    "mutation_routes_schema": "r2f.mutation-routes/v1"
   },
   "cycles": [
     {
@@ -61,8 +86,20 @@
         {
           "seed_id": "P01",
           "target_id": "discovery.late_endpoint.fuzz_v1",
-          "boundary_class": "zero",
-          "executable": true
+          "boundary_class": "finite",
+          "executable": true,
+          "mutation_routes": [
+            {
+              "surface_id": "P01",
+              "boundary_class": "finite",
+              "mutator_id": "M03"
+            },
+            {
+              "surface_id": "W02",
+              "boundary_class": "finite",
+              "mutator_id": "M03"
+            }
+          ]
         }
       ]
     },
@@ -79,7 +116,19 @@
           "seed_id": "W02",
           "target_id": "discovery.late_join_delivery.fuzz_v1",
           "boundary_class": "finite",
-          "executable": true
+          "executable": true,
+          "mutation_routes": [
+            {
+              "surface_id": "P01",
+              "boundary_class": "finite",
+              "mutator_id": "M03"
+            },
+            {
+              "surface_id": "W02",
+              "boundary_class": "finite",
+              "mutator_id": "M03"
+            }
+          ]
         }
       ]
     }
@@ -88,14 +137,38 @@
     {
       "seed_id": "P01",
       "target_id": "discovery.late_endpoint.fuzz_v1",
-      "boundary_class": "zero",
-      "executable": true
+      "boundary_class": "finite",
+      "executable": true,
+      "mutation_routes": [
+        {
+          "surface_id": "P01",
+          "boundary_class": "finite",
+          "mutator_id": "M03"
+        },
+        {
+          "surface_id": "W02",
+          "boundary_class": "finite",
+          "mutator_id": "M03"
+        }
+      ]
     },
     {
       "seed_id": "W02",
       "target_id": "discovery.late_join_delivery.fuzz_v1",
       "boundary_class": "finite",
-      "executable": true
+      "executable": true,
+      "mutation_routes": [
+        {
+          "surface_id": "P01",
+          "boundary_class": "finite",
+          "mutator_id": "M03"
+        },
+        {
+          "surface_id": "W02",
+          "boundary_class": "finite",
+          "mutator_id": "M03"
+        }
+      ]
     }
   ],
   "rmws": [
