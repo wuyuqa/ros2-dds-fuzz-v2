@@ -193,7 +193,9 @@ def test_healthy_oracle_cannot_waive_formal_execution_boundary(normal_report, fo
     root, report = normal_report(formal=formal, boundary=boundary)
     execution, = report['rows']
     assert execution['oracle_verdict'] == 'pass'
-    assert (execution['triage_disposition'], execution['reason_code']) == ('deferred', 'window_incomplete')
+    assert execution['typed_facts']['window']['complete'] is True
+    assert execution['typed_facts']['observation_complete'] is True
+    assert (execution['triage_disposition'], execution['reason_code']) == ('deferred', 'effect_evidence_incomplete')
     assert execution['candidate_eligible'] is False
     assert execution['candidate_assessment']['final']['qualified'] is not True
     ledger = json.loads((root / 'candidate_ledger.json').read_text())
