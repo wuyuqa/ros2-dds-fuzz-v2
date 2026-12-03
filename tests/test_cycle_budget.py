@@ -191,6 +191,14 @@ class CycleBudget(unittest.TestCase):
                 audit = audit_report(result["report_path"])
                 self.assertTrue(audit["evidence_valid"], audit["errors"])
                 self.assertFalse(audit["sealed"])
+                # Residual runtime evidence outside cases/ also invalidates an
+                # input-only terminal; a label cannot make those bytes vanish.
+                residual = out / "raw.jsonl"
+                residual.write_text('{"event":"synthetic_runtime_start"}\n')
+                try:
+                    self.assertFalse(audit_report(result["report_path"])["evidence_valid"])
+                finally:
+                    residual.unlink()
                 if kind == "topology" and resumed:
                     report_path = Path(result["report_path"])
                     original_report = report_path.read_bytes()

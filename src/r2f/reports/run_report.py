@@ -2184,9 +2184,25 @@ def _empty_deadline_cycle(root, report):
                    ("selected", "planned", "generated", "attempted", "actual",
                     "executed", "aborted", "interrupted"))):
         return False
-    cases = root / "cases"
-    if cases.exists() or cases.is_symlink():
-        return False
+    # A zero-work cycle only writes metadata. Reject unexpected bytes anywhere
+    # in its tree, including a root-level raw/result or a dangling runtime link.
+    import re
+    metadata = {"manifest.json", "checkpoint.json", "resume-origin-checkpoint.json",
+                "selection_log.json", "feedback.json", "corpus.json", "cycle-input.json",
+                "candidate_ledger.json", "report.json", "cycle.json", "evidence-index.json",
+                "replay-summary.json"}
+    for path in root.rglob("*"):
+        relative = path.relative_to(root)
+        if path.is_symlink():
+            return False
+        if path.is_dir():
+            if relative != Path("checkpoints"):
+                return False
+        elif (not path.is_file() or not (
+                relative.parent == Path(".") and path.name in metadata
+                or relative.parent == Path("checkpoints")
+                and re.fullmatch(r"[0-9]{8}-final\.json", path.name))):
+            return False
     final = json.loads(_path(root, "checkpoint.json").read_text())
     state = final["state"]
     continuation = state["continuation"]
