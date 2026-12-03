@@ -151,6 +151,71 @@ class CycleBudget(unittest.TestCase):
         self.assertTrue(Path(result["rows"][0]["raw_path"]).is_file())
         self.assertEqual(result["budget"]["elapsed_sec"], 2)
 
+    def test_empty_deadline_report_requires_canonical_final_checkpoint(self):
+        # Synthetic clock/source and forbidden runtime; no live qualification.
+        import itertools
+        import json
+        from r2f.campaign.checkpoint import load_checkpoint, make_checkpoint_hook
+        from r2f.core.evidence import canonical_hash
+        from r2f.reports.run_report import audit_report, exploratory_report_digest
+        from test_boundary_attempt_accounting import setup_state
+        for kind, resumed in itertools.product(("parameter", "topology"), (False, True)):
+            with self.subTest(kind=kind, resumed=resumed):
+                doc, state, cycle_id, _ = setup_state(kind)
+                doc["budget"] = {"max_inputs": 2, "max_seconds": 1}
+                source = dict(FIXTURE_SOURCE, source_frozen=True, dirty_behavior_paths=[])
+                out = self.root / (kind + str(resumed))
+                with patch("r2f.campaign.runner.source_manifest", return_value=source):
+                    if resumed:
+                        seed = self.root / (kind + "-seed")
+                        hook = make_checkpoint_hook(seed, profile=doc, cycle_id=cycle_id,
+                                                    source_manifest=source)
+                        run_exploratory_cycle(seed, **state, profile=doc, max_inputs=1,
+                                              checkpoint_hook=hook, run_id=seed.name)
+                        state = load_checkpoint(seed / "checkpoint.json", profile=doc,
+                            cycle_id=cycle_id, source_manifest=source, output_dir=out)
+                    hook = make_checkpoint_hook(out, profile=doc, cycle_id=cycle_id,
+                        source_manifest=source, continuation=state["continuation"])
+                    ticks = itertools.chain([100.0], itertools.repeat(102.0))
+                    with patch("r2f.campaign.runner.time.monotonic", side_effect=lambda: next(ticks)), \
+                         patch("r2f.runtime.execution_boundary.run_isolated_runtime",
+                               side_effect=AssertionError("empty cycle cannot dispatch")) as runtime:
+                        result = run_exploratory_cycle(out, **state, profile=doc,
+                            execute=True, runtime=runtime, runtime_boundary="isolated_netns",
+                            checkpoint_hook=hook, run_id=out.name)
+                    runtime.assert_not_called()
+                self.assertEqual(result["rows"], [])
+                self.assertEqual(result["stop_reason"], "cycle_deadline_reached")
+                self.assertTrue(all(result["cycle_budget"][key] == 0 for key in
+                    ("selected", "planned", "generated", "attempted", "actual", "executed")))
+                audit = audit_report(result["report_path"])
+                self.assertTrue(audit["evidence_valid"], audit["errors"])
+                self.assertFalse(audit["sealed"])
+                if kind == "topology" and resumed:
+                    report_path = Path(result["report_path"])
+                    original_report = report_path.read_bytes()
+                    claimed = json.loads(original_report)
+                    claimed["candidate_stop"] = {"stop_reason": "candidate_found"}
+                    claimed["report_sha256"] = exploratory_report_digest(claimed)
+                    report_path.write_text(json.dumps(claimed))
+                    self.assertFalse(audit_report(report_path)["evidence_valid"])
+                    report_path.write_bytes(original_report)
+                    # A rehashed terminal label alone cannot replace proof.
+                    checkpoint = out / "checkpoint.json"
+                    before = checkpoint.read_bytes()
+                    data = json.loads(before)
+                    data["state"]["continuation"]["stop_reason"] = "max_inputs_reached"
+                    data["checkpoint_sha256"] = canonical_hash({k:v for k,v in data.items()
+                                                              if k != "checkpoint_sha256"})
+                    checkpoint.write_text(json.dumps(data))
+                    self.assertFalse(audit_report(result["report_path"])["evidence_valid"])
+                    checkpoint.write_bytes(before)
+                    (out / "cases").mkdir()
+                    self.assertFalse(audit_report(result["report_path"])["evidence_valid"])
+                    (out / "cases").rmdir()
+                    checkpoint.unlink()
+                    self.assertFalse(audit_report(result["report_path"])["evidence_valid"])
+
     def test_cumulative_deadline_no_selection_on_resume(self):
         p = profile(); p["budget"] = {"max_inputs": 3, "max_seconds": 1}
         c, f = make_corpus(), FeedbackLog()

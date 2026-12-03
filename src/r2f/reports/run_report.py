@@ -2169,6 +2169,56 @@ def audit_exploratory_report(report_path, *, report=None, human_authority=None):
     return _with_s1_coverage(path, report if isinstance(report, dict) else {}, result)
 
 
+def _empty_deadline_cycle(root, report):
+    """Recognize a checkpoint-backed zero-selection stop; grant no execution."""
+    import math
+    from r2f.campaign.checkpoint import SCHEMA, _identity, _validate_state
+    budget, local = report.get("budget"), report.get("cycle_budget")
+    if (not isinstance(budget, dict) or not isinstance(local, dict)
+            or report.get("abort") is not None or report.get("candidate_stop") is not None):
+        return False
+    limit, elapsed = budget.get("max_seconds"), budget.get("elapsed_sec")
+    if (type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0
+            or type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < limit
+            or any(type(local.get(key)) is not int or local[key] != 0 for key in
+                   ("selected", "planned", "generated", "attempted", "actual",
+                    "executed", "aborted", "interrupted"))):
+        return False
+    cases = root / "cases"
+    if cases.exists() or cases.is_symlink():
+        return False
+    final = json.loads(_path(root, "checkpoint.json").read_text())
+    state = final["state"]
+    continuation = state["continuation"]
+    if not isinstance(continuation, dict):
+        raise ValueError("empty_cycle_continuation_invalid")
+    if (continuation.get("phase") != "final"
+            or continuation.get("stop_reason") != "cycle_deadline_reached"
+            or continuation.get("run_id") != report.get("run_id")
+            or type(continuation.get("row_count")) is not int or continuation["row_count"] != 0
+            or continuation.get("pending_selection") is not None
+            or continuation.get("pending_attempt") is not None
+            or continuation.get("budget") != budget):
+        return False
+    # Resumed identity, hash, model/state and immutable prefix are independently
+    # checked by _audit_exploratory_budget below. Fresh cycles need the same
+    # final-checkpoint validation, since they have no origin snapshot to reopen.
+    if report.get("resume_origin") is None:
+        if (final.get("schema") != SCHEMA or final.get("checkpoint_sha256") != canonical_hash({
+                k: v for k, v in final.items() if k != "checkpoint_sha256"})):
+            raise ValueError("empty_cycle_checkpoint_hash_invalid")
+        seq, previous = final.get("snapshot_sequence"), final.get("previous_checkpoint_sha256")
+        if (type(seq) is not int or seq < 0 or (seq == 0) != (previous is None)
+                or previous is not None and not _sha_or_none(previous)):
+            raise ValueError("empty_cycle_checkpoint_chain_invalid")
+        identity, seeds, registry = _identity(report["profile"], continuation["cycle_id"],
+                                             report["source_manifest"])
+        if final.get("identity") != identity:
+            raise ValueError("empty_cycle_checkpoint_identity_mismatch")
+        _validate_state(state, identity, seeds, registry)
+    return True
+
+
 def _audit_exploratory_report(report_path, *, report=None, human_authority=None):
     """Audit an exploratory report without borrowing required maturity or seal.
 
@@ -2199,7 +2249,13 @@ def _audit_exploratory_report(report_path, *, report=None, human_authority=None)
         _validate_exploratory_identity(report, errors)
         profile = _validate_exploratory_profile(report, errors)
         rows = report.get("rows")
-        if not isinstance(rows, list) or not rows:
+        empty_deadline = False
+        if isinstance(rows, list) and not rows:
+            try:
+                empty_deadline = _empty_deadline_cycle(root, report)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                errors.append("exploratory_empty_cycle_invalid:" + str(exc))
+        if not isinstance(rows, list) or not rows and not empty_deadline:
             errors.append("exploratory_rows_missing")
             rows = []
         cell_ids = [r.get("cell_id") for r in rows]
