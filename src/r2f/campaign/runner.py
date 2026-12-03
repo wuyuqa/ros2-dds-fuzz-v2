@@ -2864,6 +2864,8 @@ def _generate_case(sequence, entry, target, contract, surface, parent, mutator_i
     if deadline_reached is not None and deadline_reached():
         row.update(execution_stage="aborted", abort_reason="cycle_deadline_reached",
                    reason_code="cycle_deadline_reached", blocked_reason="cycle_deadline_reached")
+        row["boundary_qualification"] = execution_boundary_qualification(
+            runtime_boundary, config=config, row=row, output_root=result_path.parent)
         budget["aborted"] += 1
         _atomic_json(row_path, row)
         return row
@@ -2886,6 +2888,9 @@ def _generate_case(sequence, entry, target, contract, surface, parent, mutator_i
     if reason is not None:
         row.update(execution_stage="aborted", abort_reason=reason,
                    reason_code=reason, blocked_reason=reason)
+        if reason == "cycle_deadline_reached":
+            row["boundary_qualification"] = execution_boundary_qualification(
+                runtime_boundary, config=config, row=row, output_root=result_path.parent)
         budget["aborted"] += 1
         _atomic_json(row_path, row)
         return row

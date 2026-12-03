@@ -224,6 +224,32 @@ def execution_boundary_qualification(runtime_boundary=None, *, config=None, resu
                 or any(isinstance(item, dict) and item.get("pid_interpretation") == "namespace_PID_not_host_PID"
                        for item in (result.get("execution_metadata"), result.get("execution"),
                                     row.get("runtime_execution_metadata"))))
+    if not result_present:
+        # The canonical runner creates runtime/ before any carrier call. A
+        # prepared deadline terminal is not an attempted execution; neither
+        # its labels nor actual_run=False alone establish that distinction.
+        receipt = row.get("mutation_receipt")
+        receipt_fields = ("planned", "submitted", "carrier_admitted", "configured",
+                          "applied", "hit", "effect_observed")
+        if (runtime_boundary in {None, "host", "isolated_netns"}
+                and output_root is not None
+                and not Path(output_root).exists() and not Path(output_root).is_symlink()
+                and row.get("campaign_kind") == "exploratory"
+                and row.get("actual_run") is False
+                and row.get("execution_stage") == "aborted"
+                and row.get("oracle_verdict") == "unknown"
+                and all(row.get(key) == "cycle_deadline_reached"
+                        for key in ("reason_code", "abort_reason", "blocked_reason"))
+                and isinstance(receipt, dict) and set(receipt) == set(receipt_fields)
+                and all(receipt[key] is False for key in receipt_fields)
+                and all((row.get(key) is None or row.get(key) is False) for key in
+                        ("candidate_eligible", "feedback_eligible", "seal_eligible"))
+                and all(row.get(key) is None for key in
+                        ("raw_path", "raw_sha256", "runtime_execution_metadata",
+                         "runtime_status", "runtime_reason", "execution_boundary"))):
+            return {"status": "not_applicable", "eligible": False,
+                    "real_runtime_attempt": False, "errors": [],
+                    "reason_code": "cycle_deadline_reached_before_dispatch"}
     if not isolated:
         if runtime_boundary not in {None, "host"}:
             return {"status": "invalid", "reason_code": "unsupported_runtime_boundary",
@@ -314,6 +340,28 @@ def boundary_qualification_for_row(root, row, report):
             if qualified is not None:
                 return {"status": "not_applicable", "eligible": False,
                         "reason_code": "model_duplicate_content_no_execution", "errors": []}
+        if row.get("abort_reason") == "cycle_deadline_reached":
+            cell = row.get("cell_id")
+            if (not isinstance(cell, str) or cell in {"", ".", ".."}
+                    or Path(cell).name != cell or "\\" in cell):
+                raise ValueError("boundary_cell_identity_not_path_component")
+            output_root = root / "cases" / cell / "runtime"
+            if not output_root.resolve().is_relative_to(root):
+                raise ValueError("boundary_runtime_artifact_layout_mismatch")
+            qualification = execution_boundary_qualification(
+                report.get("runtime_boundary"), config=config, row=row, output_root=output_root)
+            if qualification.get("reason_code") == "cycle_deadline_reached_before_dispatch":
+                advertised = Path(row.get("runtime_result_path", ""))
+                advertised = advertised if advertised.is_absolute() else root / advertised
+                if advertised.resolve() != output_root / "runtime_result.json":
+                    raise ValueError("boundary_runtime_artifact_layout_mismatch")
+                from r2f.modules.s1.topology_targets import TOPOLOGY_TARGET
+                proof = (_topology_artifact_qualification(root, row, report)
+                         if row.get("target_id") == TOPOLOGY_TARGET else
+                         _f1_adapter_artifact_qualification(root, row, report))
+                if proof is None or proof.get("real_ros_execution") is not False:
+                    raise ValueError("deadline_prepared_input_proof_missing")
+                return qualification
         return execution_boundary_qualification(report.get("runtime_boundary"), config=config, row=row)
     cell = row.get("cell_id")
     if not isinstance(cell, str) or cell in {"", ".", ".."} or Path(cell).name != cell or "\\" in cell:
@@ -503,7 +551,7 @@ def _s1_coverage_fields(path, report, audit):
         if not isinstance(row, dict):
             query_errors.append("report_row_not_an_object")
             continue
-        evidence = _s1_row_evidence(path.parent, row, source, data["model_bindings"])
+        evidence = _s1_row_evidence(path.parent, row, source, data["model_bindings"], report)
         _s1_execution_context(path.parent, row, report, audit, evidence, source_current)
         rows.append(evidence)
         query_errors.extend(str(row.get("cell_id")) + ":" + error for error in evidence["reference_errors"])
@@ -707,7 +755,7 @@ def _s1_execution_context(root, row, report, audit, evidence, source_current):
         evidence["named_gaps"].append("execution_qualification:" + str(exc))
 
 
-def _s1_row_evidence(root, row, source, models):
+def _s1_row_evidence(root, row, source, models, report):
     """Reopen advertised references even when a fixture cannot pass seal gates."""
     evidence = {key: deepcopy(row.get(key)) for key in (
         "cell_id", "target_id", "target_revision", "rmw", "arm", "repeat",
@@ -789,7 +837,15 @@ def _s1_row_evidence(root, row, source, models):
             evidence["config"] = {"status": "invalid", "reason": str(exc)}
             errors.append("config:" + str(exc))
     runtime = {}
-    if row.get("runtime_result_path") and row.get("execution_stage") != "planned":
+    deadline_unexecuted = False
+    if row.get("abort_reason") == "cycle_deadline_reached":
+        try:
+            qualification = boundary_qualification_for_row(root, row, report)
+            deadline_unexecuted = qualification.get("reason_code") == "cycle_deadline_reached_before_dispatch"
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            errors.append("runtime:" + str(exc))
+    if (row.get("runtime_result_path") and row.get("execution_stage") != "planned"
+            and not deadline_unexecuted):
         try:
             loaded = json.loads(_path(root, row["runtime_result_path"]).read_text())
             if not isinstance(loaded, dict):
@@ -808,7 +864,7 @@ def _s1_row_evidence(root, row, source, models):
     elif origin in {"fixture", "synthetic", "offline", "injected_runtime"}:
         evidence.update(qualification="fixture", status="wired_pending_real_validation")
         evidence["named_gaps"].append("offline_fixture_not_real_execution")
-    elif row.get("execution_stage") == "planned" and not row.get("actual_run"):
+    elif deadline_unexecuted or row.get("execution_stage") == "planned" and not row.get("actual_run"):
         evidence.update(qualification="input_only", status="model_input_only")
         evidence["named_gaps"].append("execution_not_run")
     else:

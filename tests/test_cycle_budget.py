@@ -61,6 +61,65 @@ class CycleBudget(unittest.TestCase):
         self.assertEqual(result["budget"]["attempted"], 0)
         self.assertEqual(result["budget"]["actual"], 0)
         self.assertEqual(result["budget"]["unique_actual"], 0)
+        from r2f.reports.run_report import audit_report
+        audit = audit_report(result["report_path"])
+        # This legacy fixture is deliberately unfrozen; stopping must not
+        # weaken that independent gate or add a spurious missing-runtime error.
+        self.assertEqual(audit["errors"], ["exploratory_source_not_frozen"])
+
+    def test_isolated_deadline_before_dispatch_is_not_a_boundary_failure(self):
+        # Synthetic clock/source; the canonical boundary is a forbidden call.
+        # No namespace, ROS, raw observation or execution qualification is made.
+        from r2f.reports.run_report import audit_report
+        from test_model_search_topology import narrowed, fresh
+        for kind, phase in ((kind, phase) for kind in ("parameter", "topology")
+                            for phase in ("planned", "submitted")):
+            with self.subTest(kind=kind, phase=phase):
+                self.clock = 100.0
+                p = profile() if kind == "parameter" else narrowed()
+                p["budget"] = {"max_inputs": 2, "max_seconds": 1}
+                state = {} if kind == "parameter" else fresh(p)
+                def hook(payload):
+                    if ((phase == "planned" and payload["phase"] == "planned")
+                            or (phase == "submitted" and payload.get("submission_state") == "submitted")):
+                        self.clock += 2
+                source = dict(FIXTURE_SOURCE, source_frozen=True, dirty_behavior_paths=[])
+                with patch("r2f.campaign.runner.source_manifest", return_value=source), \
+                     patch("r2f.runtime.execution_boundary.run_isolated_runtime",
+                           side_effect=AssertionError("no runtime after deadline")) as runtime:
+                    result = self.run_cycle(p, **state, execute=True, runtime=runtime,
+                        runtime_boundary="isolated_netns", checkpoint_hook=hook)
+                self.assertEqual(runtime.call_count, 0)
+                self.assertIsNone(result["abort"])
+                self.assertEqual(result["stop_reason"], "cycle_deadline_reached")
+                self.assertEqual(result["budget"]["attempted"], 0)
+                self.assertEqual(result["budget"]["actual"], 0)
+                row = result["rows"][0]
+                self.assertFalse(row["actual_run"])
+                self.assertEqual(row["execution_stage"], "aborted")
+                self.assertFalse(any(row["mutation_receipt"].values()))
+                self.assertEqual(row["boundary_qualification"]["status"], "not_applicable")
+                self.assertFalse(row["boundary_qualification"]["eligible"])
+                self.assertFalse(row["boundary_qualification"]["real_runtime_attempt"])
+                audit = audit_report(result["report_path"])
+                self.assertTrue(audit["evidence_valid"], audit["errors"])
+                if kind == "topology" and phase == "submitted":
+                    # An attempted carrier can have actual_run=False. Its
+                    # directory, even empty or a dangling symlink, disqualifies
+                    # the no-dispatch terminal on an independent cold audit.
+                    directory = Path(row["runtime_result_path"]).parent
+                    for residual in ("directory", "symlink"):
+                        with self.subTest(residual=residual):
+                            if residual == "directory":
+                                directory.mkdir()
+                            else:
+                                directory.symlink_to("missing-runtime", target_is_directory=True)
+                            self.assertFalse(audit_report(result["report_path"])["evidence_valid"])
+                            directory.rmdir() if residual == "directory" else directory.unlink()
+                    self.assertTrue(audit_report(result["report_path"])["evidence_valid"])
+                    capsule = Path(row["replay_path"])
+                    capsule.write_text("{}")
+                    self.assertFalse(audit_report(result["report_path"])["evidence_valid"])
 
     def test_checkpoint_time_is_part_of_deadline_before_carrier(self):
         p = profile(); p["budget"] = {"max_inputs": 2, "max_seconds": 1}
