@@ -830,8 +830,10 @@ def audit_topology_application(plan, input_layer_receipts, runtime, *, config=No
     Insert/delete/swap: complete final action trace + raw begin/done/effects,
     omitted actions absent, swapped order observed. Deletion proves omission,
     not an independent DDS defect. Generation: new identity + predecessor close.
-    New relation/timing layers delegate raw reflection to the independent
-    operator auditor without claiming match/lifecycle effects or a hit.
+    Configuration layers delegate reflection to the independent auditor.
+    Relation responses additionally require direct raw-bound pair snapshots;
+    configuration hits and response receipts still require formal qualification.
+    No match transition, delivery, or timing lifecycle is inferred from them.
     The three legacy configuration operators keep their existing hit contract.
     An overwritten layer is unknown, never a blanket hit. Other operators remain
     named unsupported; downstream fact/oracle adapters own their own raw audits.
@@ -1052,7 +1054,7 @@ def audit_topology_application(plan, input_layer_receipts, runtime, *, config=No
                 layer["operator_application"] = operator_record
                 for key in ("configuration_application_observed", "application_kind", "qos_delta", "relation_pair", "observed_qos", "dds_contract",
                             "observed_effect", "timing_delta", "effect_scope",
-                            "effect_observation", "limitations", "public_input_interventions",
+                            "effect_observation", "relation_effect_proven", "limitations", "public_input_interventions",
                             "configuration_intervention_proven", "configuration_generations",
                             "filter_generations", "filter_scope", "filter_false_implies_unmatch",
                             "dynamic_update_covered", "lease_covered"):
@@ -1091,7 +1093,8 @@ def audit_topology_application(plan, input_layer_receipts, runtime, *, config=No
                     layer.update(
                         configuration_intervention_proven=(
                             operator_record.get("configuration_intervention_proven") is True),
-                        effect_observed=False)
+                        effect_observed=bool(real and layer["hit"] and operator == "relation.pair"
+                                             and operator_record.get("relation_effect_proven") is True))
             if configuration_audit:
                 layer["operator_application"].update(
                     status=layer["status"], raw_refs=deepcopy(layer["raw_refs"]),
