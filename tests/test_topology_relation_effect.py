@@ -59,6 +59,10 @@ def _break_last_snapshot(events, fault):
     if fault == 'reused_prior_window':
         earlier = [e for e in events if e['event'] == 'topology_pair_observation'][0]
         pointer.update(earlier['pairs'][0])
+    elif fault == 'request_before_window_time':
+        earlier = [e for e in events if e['event'] == 'topology_pair_observation'][-2]
+        # Index order still looks fresh; the window opens after these requests.
+        earlier['monotonic_ns'] = observation['monotonic_ns'] - 1
     elif fault == 'missing_ack':
         chain['command_done']['event'] = 'not_a_snapshot_ack'
     elif fault == 'wrong_generation':
@@ -89,6 +93,7 @@ def _break_last_snapshot(events, fault):
     'missing_ack', 'wrong_generation', 'wrong_gid', 'incomplete_peer_list',
     'cross_run', 'cross_domain', 'cross_clock', 'early_request', 'late_ack',
     'one_sided_peer', 'graph_scope_missing', 'reused_prior_window',
+    'request_before_window_time',
 ])
 def test_later_incomplete_pair_snapshot_cannot_fall_back_to_earlier_match(tmp_path, fault):
     plan, config, _, events = _case(tmp_path)

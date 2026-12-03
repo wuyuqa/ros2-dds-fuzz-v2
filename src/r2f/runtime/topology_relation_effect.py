@@ -44,6 +44,8 @@ def read_relation_pair_effect(events, writer_id, reader_id):
             continue
         index = observation['event_index']
         window_start = previous_observation + 1
+        window_start_ns = (events[previous_observation].get('monotonic_ns')
+                           if previous_observation >= 0 else 0)
         previous_observation = index
         live = [[e for e, end in lifetimes[eid] if e['event_index'] < index < end]
                 for eid in (writer_id, reader_id)]
@@ -73,6 +75,8 @@ def read_relation_pair_effect(events, writer_id, reader_id):
                         raise ValueError('relation_pair_snapshot_binding_mismatch:' + key)
                 if (chain[0]['event_index'] <= max(t['identity_valid_after_ref'] for t in tokens)
                         or chain[0]['monotonic_ns'] < max(t['identity_valid_after_ns'] for t in tokens)
+                        or type(window_start_ns) is not int
+                        or chain[0]['monotonic_ns'] < window_start_ns
                         or type(observation.get('monotonic_ns')) is not int
                         or chain[-1]['monotonic_ns'] > observation['monotonic_ns']):
                     raise ValueError('relation_pair_snapshot_outside_observation_window')
