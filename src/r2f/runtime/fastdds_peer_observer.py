@@ -31,7 +31,7 @@ from r2f.instrumentation.fastdds_peer.probe import (
 
 SCHEMA = 'r2f.fastdds-native-matched-peer-observation/v1'
 ORDINAL_BASIS = 'provider_instance_observation_serial_not_match_epoch'
-MEMBERSHIP_BASIS = 'reliable_stateful_native_predicate_guid_set_under_entity_mutex'
+MEMBERSHIP_BASIS = 'stateful_or_stateless_native_predicate_guid_set_under_entity_mutex'
 PREFIX = Path('/opt/ros/jazzy')
 RMW_IDENTIFIER = b'rmw_fastrtps_cpp'
 # Installed public signatures, the libraries implementing them and handle ABI.

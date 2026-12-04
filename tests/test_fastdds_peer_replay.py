@@ -275,30 +275,32 @@ def live_capsule():
     assert path.read_bytes() == before
 
 
-def test_real_live_v2_original_execution_selection_is_restored_read_only(live_capsule):
+def test_legacy_live_v2_provider_source_is_rejected_without_changing_original(live_capsule):
     _, capsule = live_capsule
     before = deepcopy(capsule.to_dict())
     row = capsule.execution
     assert row['observation_mode'] == row['runtime_execution_metadata']['observation_mode'] == 'instrumentation'
     assert not set(capsule.input['effective_input']['final_input']).intersection(KEYS)
     assert raw_sha256(row['raw_path']) == row['raw_sha256']
-    config = replay._replay_config(capsule, 'offline-live-capsule-projection', 157,
-                                   capsule.input['source_manifest'])
-    assert {key: config[key] for key in KEYS} == {key: row[key] for key in KEYS}
+    # This retained run used the reliable-only provider. Its immutable build
+    # cannot qualify the current provider source, even with intact original raw.
+    with pytest.raises(ValueError, match='provider_source_identity_mismatch'):
+        replay._replay_config(capsule, 'offline-live-capsule-projection', 157,
+                              capsule.input['source_manifest'])
     assert capsule.to_dict() == before
 
 
-def test_real_live_capsule_replay_boundary_preserves_selection_but_never_runs_dds(live_capsule, tmp_path, monkeypatch):
+def test_legacy_live_capsule_rejected_before_runtime_after_provider_change(live_capsule, tmp_path, monkeypatch):
     path, capsule = live_capsule
-    from test_campaign_exploratory_replay import blocked
-    runtime = Mock(side_effect=blocked)  # writes a fixture failure, never ROS
+    runtime = Mock(side_effect=AssertionError('legacy provider must not dispatch'))
     monkeypatch.setattr(replay, 'source_manifest', lambda _: deepcopy(capsule.input['source_manifest']))
     report = replay.replay_cell(path, output_dir=tmp_path / 'replay', domain_id=157, runtime=runtime)
-    runtime.assert_called_once()
-    config = runtime.call_args.args[0]
-    assert {key: config[key] for key in KEYS} == {key: capsule.execution[key] for key in KEYS}
-    assert report['observation_replay']['selection'] == {key: config[key] for key in KEYS}
-    assert report['real_ros_execution'] is False and report['status'] != 'pass'
+    runtime.assert_not_called()
+    assert report['status'] == 'fail_artifact'
+    assert report['reason_code'] == 'observation_execution_metadata_invalid'
+    assert report['failure_reason'] == 'provider_source_identity_mismatch'
+    assert report['runtime_invoked'] is False and report['real_runtime_attempt'] is False
+    assert report['real_ros_execution'] is False
     assert replay.audit_replay(report['report_path'])['valid']
 
 

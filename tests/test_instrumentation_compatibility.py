@@ -3,12 +3,14 @@ from copy import deepcopy
 import hashlib
 import json
 import os
+import tarfile
 from pathlib import Path
 
 import pytest
 
 from r2f.instrumentation.compatibility import qualify_carrier
 from r2f.instrumentation.fastdds_peer import probe as peer
+from r2f.instrumentation.fastdds_peer import patch_vendor as patcher
 
 
 @pytest.mark.parametrize('vendor,version,carrier', [
@@ -35,7 +37,7 @@ def write_json(path, value):
 
 
 @pytest.fixture(scope='module')
-def retained_source_receipts():
+def retained_source_receipts(tmp_path_factory):
     """Read-only historical input; no compiler, loader or live process inspection.
 
     Set R2F_FASTDDS_CP1_RETAINED_PROBE to relocate the original evidence bundle.
@@ -51,8 +53,33 @@ def retained_source_receipts():
     assert reference(build_path)['sha256'] == probe['build_manifest_sha256']
     build = json.loads(build_path.read_bytes())
     assert reference(Path(build['archive']))['sha256'] == build['archive_sha256']
-    return {key: build[key] for key in ('archive', 'archive_sha256', 'source_frozen',
-                                       'source_before', 'source_after', 'patch')}
+    # Rebuild synthetic source receipts from the fixed archive using the CURRENT
+    # patcher. Mixing historical patch-v1 receipts with today's provider falsely
+    # describes a build that never existed. No compilation or loading occurs.
+    source = tmp_path_factory.mktemp('compat-source')
+    before = {}
+    with tarfile.open(build['archive']) as archive:
+        for member in archive:
+            if not member.isfile():
+                continue
+            name = Path(*Path(member.name).parts[1:]).as_posix()
+            data = archive.extractfile(member).read()
+            before[name] = hashlib.sha256(data).hexdigest()
+            if name in patcher.SOURCE_SHA256:
+                target = source / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+    patch = patcher.patch_vendor(source)
+    after = dict(before)
+    after.update({name: row['sha256'] for name, row in patch['files'].items()})
+
+    def inventory(files):
+        digest = hashlib.sha256(json.dumps(files, sort_keys=True,
+            separators=(',', ':')).encode()).hexdigest()
+        return {'files': files, 'sha256': digest}
+    return {'archive': build['archive'], 'archive_sha256': build['archive_sha256'],
+            'source_before': inventory(before), 'source_frozen': inventory(after),
+            'source_after': inventory(after), 'patch': patch}
 
 
 @pytest.fixture
@@ -116,7 +143,7 @@ def test_consumer_gets_separate_pinned_identities_without_live_admission(retaine
     assert result['identities']['build'] == args['build_reference']
     assert result['identities']['dependencies'] == args['dependencies']
     assert result['identities']['binaries'] == build['binaries']
-    assert result['identities']['patch']['patch_id'] == 'r2f-fastdds-peer-friend-v1'
+    assert result['identities']['patch']['patch_id'] == 'r2f-fastdds-peer-friend-v2'
     assert result['identities']['process']['process_start_ticks'] == 123
     assert result['identities']['probe'] == args['probe_reference']
     assert result['run_eligible'] is False

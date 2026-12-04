@@ -1,6 +1,6 @@
 """Opt-in Fast DDS 2.14.7 source instrumentation; never loaded by black-box mode.
 
-``patch_vendor`` grants one typed friend access in six vendor headers, without
+``patch_vendor`` grants one typed friend access in eight vendor headers, without
 changing fields or virtual functions. Build provider.cpp separately against the
 patched source/configuration and the SAME instrumented vendor library. Neither
 importing this package nor applying the patch loads a native library or DDS.

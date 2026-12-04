@@ -41,7 +41,7 @@ def tree_identity(root):
 
 
 def verify_archive_tree(archive, source):
-    """Check the WHOLE source tree, allowing only our exact six-header patch."""
+    """Check the WHOLE source tree, allowing only our exact eight-header patch."""
     if digest(archive) != REFERENCE_ARCHIVE_SHA256:
         raise ValueError('reference_archive_hash_mismatch')
     expected = {}

@@ -12,7 +12,9 @@ import re
 
 from .activation import OBSERVATION_SCHEMA, manifest_for_reference
 
-MEMBERSHIP_BASIS = 'reliable_stateful_native_predicate_guid_set_under_entity_mutex'
+# The persisted peer_proof_source tag retains its v1 spelling; this basis and
+# the pinned provider source specify both supported native endpoint kinds.
+MEMBERSHIP_BASIS = 'stateful_or_stateless_native_predicate_guid_set_under_entity_mutex'
 ORDINAL_BASIS = 'provider_instance_observation_serial_not_match_epoch'
 
 

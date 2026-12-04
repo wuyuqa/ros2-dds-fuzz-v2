@@ -1,5 +1,5 @@
 // Opt-in read-only source instrumentation for official Fast DDS v2.14.7.
-// Build ONLY against the six friend-patched headers and matching vendor build.
+// Build ONLY against the eight friend-patched headers and matching vendor build.
 // No private-offset casts, listener replacement, match mutation or DDS writes.
 //
 // C ABI (native endian, fixed-width fields, sizeof(result)==64):
@@ -17,11 +17,15 @@
 // not touch out. All other failures set complete=0, copied=0. Short buffer
 // reports required_count without touching guids. Retry captures NEW state.
 //
-// Supported: RELIABLE + StatefulWriter/StatefulReader. Other types/kinds return
+// Supported: RELIABLE StatefulWriter/StatefulReader and BEST_EFFORT
+// StatelessWriter/StatelessReader. Other types/kinds return
 // UNSUPPORTED, never successful empty. NOT_ENABLED means no native entity yet.
 // Writer membership: union of local/datasharing/remote ReaderProxy GUIDs (no
 // alive filter, exactly matched_reader_is_matched). Reader membership: only
 // is_alive_ && WriterProxy::is_alive(), exactly matched_writer_is_matched.
+// Stateless writer uses ReaderLocator::remote_guid() in its three matched lists;
+// stateless reader uses RemoteWriterInfo_t::guid without an alive predicate,
+// exactly as their native membership predicates. Reusable pools are excluded.
 // Each snapshot is copied/counted under ONE original RTPS entity mutex. No DDS
 // matched-status getter (which could reset deltas) is called. It is NOT an
 // atomic cross-entity snapshot or a future/past matching-continuity guarantee.
@@ -35,8 +39,11 @@
 #include <fastdds/dds/publisher/DataWriter.hpp>
 #include <fastdds/dds/subscriber/DataReader.hpp>
 #include <fastdds/rtps/reader/StatefulReader.h>
+#include <fastdds/rtps/reader/StatelessReader.h>
 #include <fastdds/rtps/writer/ReaderProxy.h>
 #include <fastdds/rtps/writer/StatefulWriter.h>
+#include <fastdds/rtps/writer/StatelessWriter.h>
+#include <fastdds/rtps/writer/ReaderLocator.h>
 #include <fastdds/publisher/DataWriterImpl.hpp>
 #include <fastdds/subscriber/DataReaderImpl.hpp>
 #include <rtps/reader/WriterProxy.h>
@@ -144,7 +151,7 @@ int32_t finish(
 
 } // anonymous namespace
 
-// This exact class is friended in six source headers. No fields/virtual slots
+// This exact class is friended in eight source headers. No fields/virtual slots
 // are added to ANY vendor class. All traversals below are statically typed.
 class FastddsPeerAccess
 {
@@ -157,34 +164,59 @@ public:
         {
             return NOT_ENABLED;
         }
-        auto* native = dynamic_cast<rtps::StatefulWriter*>(endpoint->impl_->writer_);
-        if (!native)
+        if (auto* native = dynamic_cast<rtps::StatefulWriter*>(endpoint->impl_->writer_))
         {
-            return UNSUPPORTED;
+            std::lock_guard<eprosima::fastrtps::RecursiveTimedMutex> guard(native->getMutex());
+            if (native->getAttributes().reliabilityKind != rtps::RELIABLE)
+            {
+                return UNSUPPORTED;
+            }
+            const auto local = guid_bytes(native->getGuid());
+            std::memcpy(result.local_guid, local.data(), local.size());
+            std::vector<GuidBytes> peers;
+            // Exactly the three containers used by matched_reader_is_matched.
+            // No ReaderProxy alive/reliability filter is part of that predicate.
+            for (const auto* proxy : native->matched_local_readers_)
+            {
+                peers.push_back(guid_bytes(proxy->guid()));
+            }
+            for (const auto* proxy : native->matched_datasharing_readers_)
+            {
+                peers.push_back(guid_bytes(proxy->guid()));
+            }
+            for (const auto* proxy : native->matched_remote_readers_)
+            {
+                peers.push_back(guid_bytes(proxy->guid()));
+            }
+            return finish(peers, buffer, capacity, result);
         }
-        std::lock_guard<eprosima::fastrtps::RecursiveTimedMutex> guard(native->getMutex());
-        if (native->getAttributes().reliabilityKind != rtps::RELIABLE)
+        if (auto* native = dynamic_cast<rtps::StatelessWriter*>(endpoint->impl_->writer_))
         {
-            return UNSUPPORTED;
+            std::lock_guard<eprosima::fastrtps::RecursiveTimedMutex> guard(native->getMutex());
+            if (native->getAttributes().reliabilityKind != rtps::BEST_EFFORT)
+            {
+                return UNSUPPORTED;
+            }
+            const auto local = guid_bytes(native->getGuid());
+            std::memcpy(result.local_guid, local.data(), local.size());
+            std::vector<GuidBytes> peers;
+            // Exactly StatelessWriter::matched_reader_is_matched. The pool
+            // also contains reusable inactive locators and is never evidence.
+            for (const auto& locator : native->matched_local_readers_)
+            {
+                peers.push_back(guid_bytes(locator->remote_guid()));
+            }
+            for (const auto& locator : native->matched_datasharing_readers_)
+            {
+                peers.push_back(guid_bytes(locator->remote_guid()));
+            }
+            for (const auto& locator : native->matched_remote_readers_)
+            {
+                peers.push_back(guid_bytes(locator->remote_guid()));
+            }
+            return finish(peers, buffer, capacity, result);
         }
-        const auto local = guid_bytes(native->getGuid());
-        std::memcpy(result.local_guid, local.data(), local.size());
-        std::vector<GuidBytes> peers;
-        // Exactly the three containers used by matched_reader_is_matched.
-        // No ReaderProxy alive/reliability filter is part of that predicate.
-        for (const auto* proxy : native->matched_local_readers_)
-        {
-            peers.push_back(guid_bytes(proxy->guid()));
-        }
-        for (const auto* proxy : native->matched_datasharing_readers_)
-        {
-            peers.push_back(guid_bytes(proxy->guid()));
-        }
-        for (const auto* proxy : native->matched_remote_readers_)
-        {
-            peers.push_back(guid_bytes(proxy->guid()));
-        }
-        return finish(peers, buffer, capacity, result);
+        return UNSUPPORTED;
     }
 
     static int32_t reader(
@@ -194,30 +226,47 @@ public:
         {
             return NOT_ENABLED;
         }
-        auto* native = dynamic_cast<rtps::StatefulReader*>(endpoint->impl_->reader_);
-        if (!native)
+        if (auto* native = dynamic_cast<rtps::StatefulReader*>(endpoint->impl_->reader_))
         {
-            return UNSUPPORTED;
-        }
-        std::lock_guard<eprosima::fastrtps::RecursiveTimedMutex> guard(native->getMutex());
-        if (native->getAttributes().reliabilityKind != rtps::RELIABLE)
-        {
-            return UNSUPPORTED;
-        }
-        const auto local = guid_bytes(native->getGuid());
-        std::memcpy(result.local_guid, local.data(), local.size());
-        std::vector<GuidBytes> peers;
-        if (native->is_alive_)
-        {
-            for (const auto* proxy : native->matched_writers_)
+            std::lock_guard<eprosima::fastrtps::RecursiveTimedMutex> guard(native->getMutex());
+            if (native->getAttributes().reliabilityKind != rtps::RELIABLE)
             {
-                if (proxy->is_alive())
+                return UNSUPPORTED;
+            }
+            const auto local = guid_bytes(native->getGuid());
+            std::memcpy(result.local_guid, local.data(), local.size());
+            std::vector<GuidBytes> peers;
+            if (native->is_alive_)
+            {
+                for (const auto* proxy : native->matched_writers_)
                 {
-                    peers.push_back(guid_bytes(proxy->guid()));
+                    if (proxy->is_alive())
+                    {
+                        peers.push_back(guid_bytes(proxy->guid()));
+                    }
                 }
             }
+            return finish(peers, buffer, capacity, result);
         }
-        return finish(peers, buffer, capacity, result);
+        if (auto* native = dynamic_cast<rtps::StatelessReader*>(endpoint->impl_->reader_))
+        {
+            std::lock_guard<eprosima::fastrtps::RecursiveTimedMutex> guard(native->getMutex());
+            if (native->getAttributes().reliabilityKind != rtps::BEST_EFFORT)
+            {
+                return UNSUPPORTED;
+            }
+            const auto local = guid_bytes(native->getGuid());
+            std::memcpy(result.local_guid, local.data(), local.size());
+            std::vector<GuidBytes> peers;
+            // Exactly StatelessReader::matched_writer_is_matched. This is a
+            // discovery membership snapshot, not delivery/liveliness proof.
+            for (const auto& writer : native->matched_writers_)
+            {
+                peers.push_back(guid_bytes(writer.guid));
+            }
+            return finish(peers, buffer, capacity, result);
+        }
+        return UNSUPPORTED;
     }
 };
 

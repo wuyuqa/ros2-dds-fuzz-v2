@@ -86,7 +86,7 @@ def test_complete_bidirectional_native_set_closes_same_original_window():
 
 @pytest.mark.parametrize('damage', ['native_missing', 'short_copy', 'wrong_guid', 'wrong_role',
     'wrong_manifest', 'wrong_source', 'wrong_binary', 'wrong_inode', 'wrong_status',
-    'wrong_domain', 'ordinal_as_epoch', 'no_selection', 'duplicate_selection',
+    'wrong_domain', 'ordinal_as_epoch', 'legacy_membership_basis', 'no_selection', 'duplicate_selection',
     'selection_other_process', 'selection_after_capture', 'capture_before_request',
     'pretend_public', 'remove_all_match_labels'])
 def test_bad_native_receipt_never_falls_back_or_closes(damage):
@@ -105,6 +105,8 @@ def test_bad_native_receipt_never_falls_back_or_closes(damage):
     elif damage == 'wrong_status': obs['native_result']['status'] = 4
     elif damage == 'wrong_domain': obs['domain_id'] += 1
     elif damage == 'ordinal_as_epoch': obs['snapshot_ordinal_basis'] = 'match_epoch'
+    elif damage == 'legacy_membership_basis':
+        obs['membership_basis'] = 'reliable_stateful_native_predicate_guid_set_under_entity_mutex'
     elif damage == 'no_selection': selected['event'] = 'irrelevant'
     elif damage == 'duplicate_selection':
         other = next(row for row in rows if row['event']=='native_peer_provider_selected' and row is not selected)
