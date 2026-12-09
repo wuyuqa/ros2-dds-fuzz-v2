@@ -216,12 +216,15 @@ def _validate_topology_identity(row, identity):
     participant_identity = _topology_participant_identity(row, events)
     lookup = _topology_topic_lookup(row, events)
     pairs = identity.get("pairs")
-    if not isinstance(pairs, list) or (not pairs and not (lookup and lookup.get("checks"))):
+    has_signal_crash = "topology.worker_signal_crash" in (row.get("oracle") or {}).get("forbidden_residuals", [])
+    if not isinstance(pairs, list) or (not pairs and not (lookup and lookup.get("checks")) and not has_signal_crash):
         raise ValueError("topology requires concrete directed pairs, not total counts")
     seen = set()
     for pair in pairs:
         if not isinstance(pair, dict):
             raise ValueError("topology pair invalid")
+        if has_signal_crash and (pair.get("writer_generation") is None or pair.get("reader_generation") is None):
+            continue
         keys = []
         for role in ("writer", "reader"):
             logical_id, generation = pair.get(role), pair.get(role + "_generation")
@@ -304,6 +307,18 @@ def _validate_topology_identity(row, identity):
             if lookup is None or not any(c.get("violation") == "topology.topic_lookup_mismatch" for c in lookup["checks"]):
                 raise ValueError("topic lookup anomaly lacks raw query evidence")
             applicable = True
+        if "topology.worker_signal_crash" in (row.get("oracle") or {}).get("forbidden_residuals", []):
+            crash = facts.get("sut_signal_crash")
+            if not isinstance(crash, dict):
+                raise ValueError("worker signal crash lacks typed crash evidence")
+            rc = crash.get("returncode")
+            exit_ref = crash.get("exit_ref")
+            if (not isinstance(rc, int) or isinstance(rc, bool) or not (rc < 0 or rc >= 128)
+                    or not isinstance(exit_ref, dict)
+                    or not (0 <= exit_ref.get("event_index", -1) < len(events))
+                    or events[exit_ref["event_index"]].get("returncode") != rc):
+                raise ValueError("worker signal crash differs from raw exit event")
+            applicable = True
         if not applicable:
             raise ValueError("topology anomaly requires concrete applicable pair objects")
 
@@ -316,11 +331,20 @@ def _validate_topology_admission(row):
         raise ValueError("topology candidate qualification not granted")
     if row.get("oracle_verdict") != "fail" or oracle.get("verdict") != "fail":
         raise ValueError("topology candidate requires primary fail")
+    verified_crash_or_cft = bool(
+        {"topology.worker_signal_crash", "topology.cft_predicate_mismatch"}
+        & set(oracle.get("forbidden_residuals") or [])
+    )
+    required_facts = (
+        ("execution_evidence", "source_provenance_qualified", "environment_healthy",
+         "process_healthy", "endpoint_identity_complete")
+        if verified_crash_or_cft else
+        ("execution_evidence", "source_provenance_qualified", "environment_healthy",
+         "process_healthy", "observation_complete", "endpoint_identity_complete")
+    )
     if (facts.get("fixture") is not False or facts.get("control_excluded") is not False
             or facts.get("tool_error") is not False or oracle.get("diagnostic_only") is not False
-            or any(facts.get(key) is not True for key in
-                   ("execution_evidence", "source_provenance_qualified", "environment_healthy",
-                    "process_healthy", "observation_complete", "endpoint_identity_complete"))):
+            or any(facts.get(key) is not True for key in required_facts)):
         raise ValueError("topology candidate requires qualified complete natural evidence")
 
 

@@ -5,6 +5,7 @@
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -22,7 +23,11 @@ def main(argv=None):
                         help='execution route only; defaults to host, not evidence qualification')
     parser.add_argument('--episode-checkpoint', help='reconstruct a declared topology checkpoint in a fresh runtime before suffix actions; not DDS memory restoration')
     parser.add_argument('--verify', type=Path, metavar='REPLAY_REPORT', help='read-only artifact and comparison audit')
+    parser.add_argument('--allow-dirty-source', action='store_true',
+                        help='exploratory opt-in: allow dirty working tree while still checking behavior_tree_sha256 match')
     args = parser.parse_args(argv)
+    if args.allow_dirty_source:
+        os.environ['R2F_EXPLORATORY_ALLOW_DIRTY'] = '1'
     if args.verify:
         if (args.capsule is not None or args.output is not None or args.domain is not None
                 or args.runtime_boundary is not None or args.episode_checkpoint is not None):

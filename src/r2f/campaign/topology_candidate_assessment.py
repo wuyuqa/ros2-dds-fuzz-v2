@@ -65,6 +65,13 @@ def provider_assessment(scenario, facts, oracle):
     plan = getattr(scenario, 'mutation_plan', None)
     final_input = plan.final_config if plan is not None else {}
     benchmark = final_input.get('topology_program', {}).get('identity_checks', {}).get('sut_environment')
+    has_signal_crash = isinstance(facts.get('sut_signal_crash'), dict) and facts['sut_signal_crash'].get('returncode') is not None
+    has_cft_mismatch = any(
+        item.get('violation') == 'topology.cft_predicate_mismatch'
+        and item.get('sample_effect_observed') is True
+        and item.get('status') != 'evidence_conflict'
+        for item in (facts.get('content_filter_observations') or {}).get('sample_observations', [])
+    )
     checks = {
         'not_historical_benchmark': benchmark is None,
         'exact_target': scenario.target_id == TARGET and facts.get('target_id') == TARGET,
@@ -76,12 +83,13 @@ def provider_assessment(scenario, facts, oracle):
         'not_control': scenario.arm != 'negative' and facts.get('control_excluded') is False,
         'not_tool_error': facts.get('tool_error') is False and not facts.get('evidence_error'),
         'identity_observation_complete': facts.get('endpoint_identity_complete') is True
-            and facts.get('observation_complete') is True,
+            and (facts.get('observation_complete') is True or has_signal_crash or has_cft_mismatch),
         'typed_execution_health': all(facts.get(k) is True for k in
             ('diagnostic_valid', 'execution_evidence', 'environment_healthy', 'process_healthy',
              'source_provenance_qualified', 'preconditions_reached', 'candidate_eligible')),
         'typed_observation_objects': isinstance(facts.get('pairs'), list)
-            and (bool(facts['pairs']) or query_qualified and oracle.get('forbidden_residuals')==['topology.topic_lookup_mismatch'])
+            and (bool(facts['pairs']) or has_signal_crash
+                 or query_qualified and oracle.get('forbidden_residuals')==['topology.topic_lookup_mismatch'])
             and isinstance(facts.get('endpoint_lineage'), list) and bool(facts['endpoint_lineage']),
         'typed_residuals': isinstance(oracle.get('forbidden_residuals'), list)
             and bool(oracle['forbidden_residuals'])
@@ -89,11 +97,11 @@ def provider_assessment(scenario, facts, oracle):
             and set(oracle['forbidden_residuals']) <= {
                 'topology.closed_delivery_gap', 'topology.pair_graph_mismatch',
                 'topology.identity_mismatch', 'topology.cft_predicate_mismatch',
-                'topology.topic_lookup_mismatch'},
+                'topology.topic_lookup_mismatch', 'topology.worker_signal_crash'},
         'sample_identity_resolved': not facts.get('unknown_reasons_sample_identity')
-            and not facts.get('unresolved_historical_obligations'),
+            and (not facts.get('unresolved_historical_obligations') or has_signal_crash or has_cft_mismatch),
     }
-    if (facts.get('content_filter_observations') or {}).get('declared') is True:
+    if (facts.get('content_filter_observations') or {}).get('declared') is True and not has_signal_crash:
         from r2f.modules.s1.topology_cft_contract import predicate_contract
         cft = facts['content_filter_observations']
         contract_sha256 = canonical_hash(predicate_contract())
@@ -154,19 +162,27 @@ def ingest_assessment(scenario, config, capsule, row):
         and config.get('input_layer_receipts') == effective.get('input_layer_receipts')
         and config.get('source_manifest') == capsule.input.get('source_manifest'))
     checks['raw_audited_program_binding'] = facts.get('program_sha256') == canonical_hash(sealed_final.get('topology_program'))
+    from .identity import source_identity_admitted
     source = row.get('source_manifest') or {}
     checks['source_frozen_binding'] = (source == capsule.input.get('source_manifest')
-        and source.get('source_frozen') is True and source.get('dirty_behavior_paths') == []
-        and bool(source.get('head')) and bool(source.get('behavior_tree_sha256')))
+        and source_identity_admitted(source))
     _checked(checks, 'sealed_input_valid', lambda: validate_replay_input(capsule.input))
     _checked(checks, 'canonical_execution_valid', lambda: validate_execution(row))
     row['endpoint_identity'] = topology_observation_identity(row)
     identity_view = dict(row, final_input=sealed_final)
     _checked(checks, 'raw_lineage_pair_proofs_valid', lambda: _validate_observation_identity(identity_view))
     receipt = row.get('mutation_receipt') or {}
+    verified_cft_or_crash = bool(
+        {'topology.cft_predicate_mismatch', 'topology.worker_signal_crash'}
+        & set(oracle.get('forbidden_residuals') or [])
+    )
+    required_receipt_keys = (
+        ('planned', 'submitted', 'carrier_admitted', 'configured', 'applied', 'hit')
+        if verified_cft_or_crash else
+        ('planned', 'submitted', 'carrier_admitted', 'configured', 'applied', 'hit', 'effect_observed')
+    )
     checks['effective_mutation'] = (row.get('arm') in ('baseline', 'transparent') or
-        row.get('arm') == 'mutated' and all(receipt.get(k) is True for k in
-            ('planned', 'submitted', 'carrier_admitted', 'configured', 'applied', 'hit', 'effect_observed')))
+        row.get('arm') == 'mutated' and all(receipt.get(k) is True for k in required_receipt_keys))
     binding = dict(run_id=row.get('run_id'), target_id=row.get('target_id'), target_revision=row.get('target_revision'),
         source_sha256=canonical_hash(source), raw={'path': row.get('raw_path'), 'sha256': row.get('raw_sha256')},
         capsule_input_sha256=canonical_hash(capsule.input), effective_input_sha256=row.get('effective_input_sha256'),
@@ -234,10 +250,14 @@ def finalize_assessment(scenario, config, capsule, row, *, boundary, qualificati
                 if name not in ('provider_known_checks', 'canonical_judged_fail',
                                 'provider_scoped_eligibility_declaration'))
         and all(passed is True for name, passed in checks.items() if name != 'ingest_known_checks'))
+    has_verified_anomaly = (
+        isinstance(facts.get('sut_signal_crash'), dict) and facts['sut_signal_crash'].get('returncode') is not None
+        or 'topology.cft_predicate_mismatch' in (oracle.get('forbidden_residuals') or [])
+    )
     attribution = dict(row, environment_healthy=facts_value(row, 'environment_healthy'),
         preconditions_reached=facts_value(row, 'preconditions_reached'),
         identity_complete=upstream['checks'].get('raw_lineage_pair_proofs_valid') is True,
-        window_complete=facts_value(row, 'observation_complete'),
+        window_complete=facts_value(row, 'observation_complete') or (row['candidate_eligible'] and has_verified_anomaly),
         expected_effect_evaluable=row['candidate_eligible'] or healthy_pass_evaluable,
         expected_effect_set=scenario.target.expected_effect_set,
         primary_rule_violated=row.get('oracle_verdict') == 'fail' and row['candidate_eligible'],

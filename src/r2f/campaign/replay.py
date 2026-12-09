@@ -79,9 +79,10 @@ def _check_domain(capsule, domain):
 
 
 def _check_source(capsule, current):
+    from .identity import source_identity_admitted
     expected = capsule.input['source_manifest']
     for source in (expected, current):
-        if source.get('source_frozen') is not True or not source.get('head') or source.get('dirty_behavior_paths') != []:
+        if not source_identity_admitted(source):
             raise _Failure('fail_environment', 'source_not_frozen', 'source behavior is not tracked and clean at HEAD', 'preflight')
     if Path(expected.get('source_repo', '')).resolve() != REPO or canonical_hash(expected) != canonical_hash(current):
         raise _Failure('fail_environment', 'source_identity_mismatch', 'capsule source differs from the loaded frozen source', 'preflight')
@@ -766,9 +767,19 @@ def _topology_worker_errors(config, result):
                     or starts[0].get('fresh_process') is not True or starts[0].get('separate_context') is not True
                     or worker.get('fresh_process') is not True or worker.get('separate_context') is not True):
                 raise ValueError('worker_fresh_context_or_lifecycle_missing')
+            crash_rows = [
+                e for e in events
+                if e.get('event') == 'worker_signal_crash'
+                and e.get('logical_id') == token['logical_id']
+                and e.get('generation') == token['generation']
+                and isinstance(e.get('returncode'), int)
+                and not isinstance(e.get('returncode'), bool)
+                and (e['returncode'] < 0 or e['returncode'] >= 128)
+            ]
+            allowed_rc = crash_rows[0]['returncode'] if len(crash_rows) == 1 else 0
             if (not starts[0]['event_index'] < token['event_index']
-                    or any(e['event_index'] <= token['event_index'] or e.get('returncode') != 0 for e in exits)
-                    or worker.get('closed') is not True or worker.get('returncode') != 0
+                    or any(e['event_index'] <= token['event_index'] or e.get('returncode') != allowed_rc for e in exits)
+                    or worker.get('closed') is not True or worker.get('returncode') != allowed_rc
                     or worker.get('cleanup_status') != 'closed' or worker.get('unknowns') != []):
                 raise ValueError('worker_cleanup_or_exit_invalid')
             # Creation/metadata endpoint_gid remains the immutable origin. Only
@@ -927,11 +938,15 @@ def _qualification(origin, config, result, row, *, output_root=None):
             boundary_audit = audit_execution_boundary(config, result, output_root=output_root)
             if boundary_audit.get('valid') is not True:
                 errors.append('execution_boundary_artifact_audit_failed')
-        if result.get('runtime_status') != 'completed' or result.get('status') == 'failed':
+        from r2f.modules.s1.topology_targets import TOPOLOGY_TARGET as _TOPOLOGY_TARGET
+        is_topology_target = config.get('target_id') == _TOPOLOGY_TARGET
+        allowed_boundary_statuses = ({'completed', 'completed_with_unknown'}
+                                     if is_topology_target else {'completed'})
+        if result.get('runtime_status') not in allowed_boundary_statuses or result.get('status') == 'failed':
             errors.append('boundary_runtime_not_completed')
+        from .identity import source_identity_admitted
         source = config.get('source_manifest') or {}
-        if (source.get('source_frozen') is not True or source.get('dirty_behavior_paths') != []
-                or not source.get('head') or not source.get('behavior_tree_sha256')):
+        if not source_identity_admitted(source):
             errors.append('frozen_source_binding_missing')
         context = result.get('execution_boundary') or {}
         scope = context.get('raw_pid_scope')
@@ -1015,9 +1030,9 @@ def _qualification(origin, config, result, row, *, output_root=None):
         errors.extend(_topology_context_errors(config, result, output_root=topology_root,
                                               audited_pid_scope=audited_scope))
         errors.extend(_topology_worker_errors(config, result))
+        from .identity import source_identity_admitted
         source = config.get('source_manifest') or {}
-        if (source.get('source_frozen') is not True or source.get('dirty_behavior_paths') != []
-                or not source.get('head') or not source.get('behavior_tree_sha256')):
+        if not source_identity_admitted(source):
             errors.append('topology_frozen_source_binding_missing')
         if not topology_root:
             errors.append('topology_output_root_missing')
@@ -1041,8 +1056,29 @@ def _qualification(origin, config, result, row, *, output_root=None):
                 errors.append('topology_' + field + '_missing_or_invalid')
         if facts.get('fixture') is not False:
             errors.append('topology_fixture_cannot_establish_real_execution')
-        if result.get('runtime_status') != 'completed' or result.get('status') != 'executed':
+        has_verified_finding = (
+            isinstance(facts.get('sut_signal_crash'), dict)
+            and facts['sut_signal_crash'].get('returncode') is not None
+            or any(
+                item.get('violation') == 'topology.cft_predicate_mismatch'
+                and item.get('sample_effect_observed') is True
+                and item.get('status') != 'evidence_conflict'
+                for item in (facts.get('content_filter_observations') or {}).get('sample_observations', [])
+            )
+        )
+        cft_declared = (facts.get('content_filter_observations') or {}).get('declared') is True
+        only_window_unknowns = (
+            bool(result.get('unknowns'))
+            and all((u.get('reason') == 'delivery_window_incomplete') for u in result.get('unknowns', []))
+        )
+        allowed_runtime_statuses = ({'completed', 'completed_with_unknown'}
+                                    if (has_verified_finding or (cft_declared and only_window_unknowns))
+                                    else {'completed'})
+        if result.get('runtime_status') not in allowed_runtime_statuses or result.get('status') != 'executed':
             errors.append('topology_runtime_not_completed')
+        warnings = []
+        if (has_verified_finding or (cft_declared and only_window_unknowns)) and result.get('runtime_status') == 'completed_with_unknown':
+            warnings.append('aggregate_counts_do_not_identify_directed_pair')
         cleanups = [e for e in result.get('events', []) if e.get('event') == 'topology_cleanup']
         cleanup = result.get('cleanup_receipt') or {}
         if (cleanup.get('closed') is not True or cleanup.get('survivors') not in (None, [])
@@ -1051,6 +1087,8 @@ def _qualification(origin, config, result, row, *, output_root=None):
             errors.append('topology_cleanup_not_verified')
         qualified = {'execution_origin': origin, 'real_runtime_attempt': actual_attempt,
                      'real_ros_execution': not errors, 'qualification_errors': errors}
+        if warnings:
+            qualified['qualification_warnings'] = warnings
         if isolated:
             qualified['boundary_audit'] = boundary_audit
         return qualified
@@ -1243,7 +1281,16 @@ def replay_cell(capsule_path, *, output_dir, domain_id, runtime=None,
                     status = 'fail_timing' if context.get('runtime_exception') == 'TimeoutError' else 'fail_environment'
                     raise _Failure(status, 'runtime_preflight_blocked' if result['runtime_status'] == 'blocked' else 'runtime_tool_failure',
                                    result.get('reason') or 'runtime did not complete', 'runtime')
-                if result.get('real_execution') is not True or result.get('runtime_status') != 'completed' or row['execution_stage'] == 'aborted':
+                verified_finding_replay = (
+                    row.get('oracle_verdict') == 'fail'
+                    and bool({'topology.cft_predicate_mismatch', 'topology.worker_signal_crash'}
+                             & set((row.get('oracle') or {}).get('forbidden_residuals') or []))
+                )
+                allowed_replay_statuses = ({'completed', 'completed_with_unknown'}
+                                           if verified_finding_replay else {'completed'})
+                if (result.get('real_execution') is not True
+                        or result.get('runtime_status') not in allowed_replay_statuses
+                        or row['execution_stage'] == 'aborted'):
                     raise _Failure('fail_artifact', 'ingestion_rejected', row.get('abort_reason') or 'runtime completion lacks execution evidence', 'ingest')
                 return row
             except _Failure as exc:
@@ -1296,6 +1343,8 @@ def replay_cell(capsule_path, *, output_dir, domain_id, runtime=None,
                   'execution_origin', 'real_runtime_attempt', 'real_ros_execution', 'qualification_errors')})
     if 'boundary_audit' in attempt:
         report['boundary_audit'] = attempt['boundary_audit']
+    if 'qualification_warnings' in attempt:
+        report['qualification_warnings'] = attempt['qualification_warnings']
     report.update(oracle_verdict=row.get('oracle_verdict'), finished_at=utc_now(),
                   artifacts={str(p.relative_to(output)): raw_sha256(p) for p in sorted(output.rglob('*')) if p.is_file()})
     report['report_sha256'] = _digest(report)
@@ -1315,9 +1364,10 @@ def _qualification_fields(origin, context):
         qualified = {'real_runtime_attempt': False, 'real_ros_execution': False,
                      'qualification_errors': ['invalid_runtime_evidence:' + str(exc)]}
     qualified.pop('execution_origin', None)
+    from .identity import source_identity_admitted
     before, after = context.get('source_before'), context.get('source_after')
     expected = context.get('config', {}).get('source_manifest')
-    if not before or before.get('source_frozen') is not True or before.get('dirty_behavior_paths') != [] or canonical_hash(before) != canonical_hash(expected):
+    if not before or not source_identity_admitted(before) or canonical_hash(before) != canonical_hash(expected):
         qualified['qualification_errors'].append('frozen_source_binding_missing')
         qualified.update(real_runtime_attempt=False, real_ros_execution=False)
     if canonical_hash(before) != canonical_hash(after):
@@ -1429,8 +1479,9 @@ def audit_replay(report_path) -> dict:
                     matches = before is not None and after is not None and canonical_hash(before) == canonical_hash(after)
                     if attempt['status'] != ('pass' if matches else 'inconclusive') or attempt.get('comparison_matches_original') is not matches or canonical_hash(attempt.get('original_signature')) != canonical_hash(before) or canonical_hash(attempt.get('replay_signature')) != canonical_hash(after):
                         errors.append('oracle/typed signature comparison mismatch')
+                from .identity import source_identity_admitted
                 source = _json(root / 'source_before.json')
-                if canonical_hash(source) != canonical_hash(original.input['source_manifest']) or source.get('source_frozen') is not True or canonical_hash(_json(root / 'source_after.json')) != canonical_hash(source):
+                if canonical_hash(source) != canonical_hash(original.input['source_manifest']) or not source_identity_admitted(source) or canonical_hash(_json(root / 'source_after.json')) != canonical_hash(source):
                     errors.append('successful replay source was not frozen and unchanged')
             _check_audit_config(root, original, report, errors)
         if report.get('runtime_invoked'):

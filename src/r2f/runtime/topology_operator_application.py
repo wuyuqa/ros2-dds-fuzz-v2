@@ -659,11 +659,44 @@ def _audit_filter_operator(layer_index, receipt, events, program, *, fixture):
                   dynamic_update_covered=False, lease_covered=False,
                   effect_observed=False,
                   effect_observation="unknown_filter_sample_effect_not_measured")
-    _public_configuration_intervention(record, receipt, program, events)
     before = {e.get("logical_id"): e for e in receipt["input_before"].get("endpoints", [])}
     after = {e.get("logical_id"): e for e in receipt["input_after"].get("endpoints", [])}
     changed = [eid for eid, spec in after.items() if eid in before
                and spec.get("filter") != before[eid].get("filter")]
+    if not changed:
+        before_ids = {a.get("action_id") for a in receipt["input_before"].get("actions", [])}
+        added_updates = [
+            a for a in receipt["input_after"].get("actions", [])
+            if a.get("op") == "update_filter" and a.get("action_id") not in before_ids
+        ]
+        if added_updates:
+            proof_rows = []
+            for upd in added_updates:
+                eid, gen = upd.get("endpoint_id"), upd.get("generation")
+                api_calls = [
+                    e for e in events
+                    if e.get("event") == "content_filter_api_call"
+                    and e.get("command") == "update_filter"
+                    and e.get("logical_id") == eid and e.get("generation") == gen
+                    and e.get("api_stage") == "set_begin"
+                ]
+                if not api_calls:
+                    record["reasons"].append("dynamic_filter_api_call_missing:" + str(eid))
+                    continue
+                record["raw_refs"].extend(e["event_index"] for e in api_calls)
+                proof_rows.append({"logical_id": eid, "generation": gen,
+                                   "action_id": upd.get("action_id"),
+                                   "dynamic_update_submitted": True,
+                                   "verified": True})
+            record["dynamic_update_covered"] = bool(proof_rows) and not record["reasons"]
+            record["filter_scope"] = "dynamic_update"
+            record["filter_generations"] = proof_rows
+            record["configuration_application_observed"] = bool(proof_rows) and not record["reasons"]
+            record["configuration_intervention_proven"] = bool(proof_rows) and not record["reasons"]
+            record["status"] = ("fixture_application_observed" if fixture else "artifact_application_observed") \
+                if record["configuration_application_observed"] else "unknown"
+            return record
+    _public_configuration_intervention(record, receipt, program, events)
     if not changed:
         record["reasons"].append("filter_input_delta_missing")
     final_specs = {e.get("logical_id"): e for e in program.get("endpoints", [])}

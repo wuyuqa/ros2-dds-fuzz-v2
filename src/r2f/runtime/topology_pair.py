@@ -2257,8 +2257,17 @@ def _execution_workers(events, raw_path, program=None, *, config=None):
     return workers
 
 
-def _cleanup_is_complete(receipt, backend, netem_ctx, *, netem_required=False):
+def _cleanup_is_complete(receipt, backend, netem_ctx, *, netem_required=False, crashed_pids=None):
     """Conservative final cleanup observation, independent of execution eligibility."""
+    crashed_pids = set(crashed_pids or ())
+
+    def _rc_ok(code, pid=None):
+        if type(code) is not int:
+            return False
+        if code == 0:
+            return True
+        return pid in crashed_pids and (code < 0 or code >= 128)
+
     if (not isinstance(receipt, dict) or receipt.get("closed") is not True
             or receipt.get("errors", []) != [] or receipt.get("survivors", []) != []
             or receipt.get("error") is not None):
@@ -2266,17 +2275,20 @@ def _cleanup_is_complete(receipt, backend, netem_ctx, *, netem_required=False):
     returncodes = receipt.get("returncodes", [])
     workers = receipt.get("workers", [])
     if (not isinstance(returncodes, list) or not isinstance(workers, list)
-            or any(type(code) is not int or code != 0 for code in returncodes)
             or any(not isinstance(worker, dict) or worker.get("closed") is not True
-                   or ("returncode" in worker and
-                       (type(worker["returncode"]) is not int or worker["returncode"] != 0))
+                   or ("returncode" in worker and not _rc_ok(worker["returncode"], worker.get("pid")))
                    for worker in workers)):
+        return False
+    if len(returncodes) == len(workers):
+        if any(not _rc_ok(code, w.get("pid")) for code, w in zip(returncodes, workers)):
+            return False
+    elif any(type(code) is not int or code != 0 for code in returncodes):
         return False
     for worker in getattr(backend, "processes", []) or []:
         process = worker.process
         if process is not None:
             code = process.poll()
-            if type(code) is not int or code != 0:
+            if not _rc_ok(code, process.pid):
                 return False
     if netem_required and netem_ctx is None:
         # Setup/start failed before a restorable window receipt was returned.
@@ -2977,10 +2989,10 @@ def run_topology(program, config, output_dir, *, backend=None):
     def check_topology_source(phase):
         if not backend.real_ros:
             return
-        from r2f.campaign.identity import source_manifest
+        from r2f.campaign.identity import source_manifest, source_identity_admitted
         measured = source_manifest(cfg["source_repo"])
         emit("topology_source_checked", phase=phase, source=measured)
-        if (not measured.get("source_frozen") or measured != cfg.get("source_manifest")
+        if (not source_identity_admitted(measured) or measured != cfg.get("source_manifest")
                 or (source_before is not None and measured != source_before)):
             raise TopologyBackendBlocked("source_identity_changed_or_not_frozen")
         return measured
@@ -3008,9 +3020,10 @@ def run_topology(program, config, output_dir, *, backend=None):
             from .ros2_pair import verify_pair_lease
             held = verify_pair_lease(lease, cfg, output_dir)
             measured = check_topology_source("before_presteps")
+            from r2f.campaign.identity import source_identity_admitted
             ready = {"environment_ok": preflight.get("ok") is True,
                      "locks_held": len(held) == 3,
-                     "source_identity_ok": measured == source_before and measured.get("source_frozen") is True,
+                     "source_identity_ok": measured == source_before and source_identity_admitted(measured),
                      "topology_capability_admitted": True}
         else:
             ready = {"environment_ok": False, "locks_held": False,
@@ -3165,6 +3178,53 @@ def run_topology(program, config, output_dir, *, backend=None):
         concurrent_begun = {}
         concurrent_results = {}
         failed_concurrent_groups = set()
+        signal_crashed_workers = {}
+
+        def _is_signal_rc(rc):
+            return isinstance(rc, int) and not isinstance(rc, bool) and (rc < 0 or rc >= 128)
+
+        def _capture_signal_crash(action, before, *, target_eid=None, exc=None):
+            """Record a POSIX signal crash on a live ROS worker without marking harness guard reject."""
+            if not backend.real_ros:
+                return False
+            crashed = []
+            check_eids = [target_eid] if target_eid in state else list(state)
+            for cand_eid in check_eids:
+                st_c = state.get(cand_eid) or {}
+                handle_c = st_c.get("handle")
+                if not st_c.get("alive") or not isinstance(handle_c, dict):
+                    continue
+                proc = handle_c.get("process")
+                rc = proc.process.poll() if (proc is not None and proc.process is not None) else None
+                if _is_signal_rc(rc):
+                    crashed.append((cand_eid, st_c, handle_c, rc))
+            if not crashed:
+                return False
+            for cand_eid, st_c, handle_c, rc in crashed:
+                sig = -rc if rc < 0 else rc - 128
+                info = {
+                    "logical_id": cand_eid,
+                    "generation": st_c["generation"],
+                    "endpoint_gid": handle_c.get("endpoint_gid"),
+                    "pid": handle_c.get("pid"),
+                    "pgid": handle_c.get("pgid"),
+                    "process_start_ticks": handle_c.get("process_start_ticks"),
+                    "endpoint_generation": handle_c.get("endpoint_generation"),
+                    "returncode": rc,
+                    "signal": sig,
+                    "action_id": action.get("action_id"),
+                    "error": str(exc) if exc is not None else None,
+                }
+                signal_crashed_workers[cand_eid] = info
+                st_c["alive"] = False
+                emit("worker_signal_crash", **info, fixture=False, execution_evidence=True)
+            primary = signal_crashed_workers[crashed[0][0]]
+            record_action(action, before, {**before, "worker_signal_crash": primary},
+                          disposition="worker_signal_crash", satisfied=False,
+                          requires=[{"id": "worker_process_alive", "status": "unsatisfied"}],
+                          worker_signal_crash=primary, execution_evidence=True)
+            return True
+
         def execute_action(action_index, action):
             if action["action_id"] not in concurrent_begun:
                 check_topology_source("before_action:" + action["action_id"])
@@ -3310,8 +3370,12 @@ def run_topology(program, config, output_dir, *, backend=None):
                         # Commit a real pre-update observation before issuing the API call.
                         backend.pump(0.0)
                         close_delivery_windows()
-                        update = backend.update_filter(st["handle"], params["expression"], params["parameters"])
+                        update = backend.update_filter(
+                            st["handle"], params["expression"], params["parameters"],
+                            passthrough_invalid=bool(params.get("passthrough_invalid", False)))
                     except TopologyBackendError as exc:
+                        if _capture_signal_crash(action, before, target_eid=eid, exc=exc):
+                            return
                         record_guard(action, "filter_update_transport_error", str(exc), kind="tool", before=before)
                         return
                     receipt = update.get("filter_receipt") or {}
@@ -3491,6 +3555,8 @@ def run_topology(program, config, output_dir, *, backend=None):
                         return
                     except TopologyBackendError as exc:
                         interrupt_writer_windows(eid, "publish_batch_tool_error")
+                        if _capture_signal_crash(action, before, exc=exc):
+                            return
                         if params.get("concurrency_group") is not None:
                             record_action(action, before, {k: state[eid][k] for k in ("generation", "alive", "next_sequence")},
                                           disposition="tool_error", satisfied=False,
@@ -3575,7 +3641,12 @@ def run_topology(program, config, output_dir, *, backend=None):
                         return
                     targets = [eid] if eid is not None else None
                     snapshot_start = len(events)
-                    snapshot = snapshot_handles(targets)
+                    try:
+                        snapshot = snapshot_handles(targets)
+                    except TopologyBackendError as exc:
+                        if _capture_signal_crash(action, before, target_eid=eid, exc=exc):
+                            return
+                        raise
                     if "episode" in effective_program:
                         episode_snapshots[aid] = (snapshot_start, snapshot)
                     receipt = note_snapshot(aid, snapshot, params.get("label"))
@@ -3771,6 +3842,8 @@ def run_topology(program, config, output_dir, *, backend=None):
         if "episode" not in effective_program:
             for action_index, action in enumerate(effective_program["actions"]):
                 execute_action(action_index, action)
+                if signal_crashed_workers:
+                    break
         else:
             from r2f.campaign.episode import EpisodeStore, run_episode
             from r2f.campaign.topology_episode import (
@@ -3928,7 +4001,8 @@ def run_topology(program, config, output_dir, *, backend=None):
             result["reason"] = result["reason"] or "cleanup_failed:" + type(exc).__name__
         result["cleanup_receipt"] = cleanup_receipt
         emit("topology_cleanup", receipt=cleanup_receipt)
-        cleanup_complete = _cleanup_is_complete(cleanup_receipt, backend, netem_ctx=None)
+        crashed_pids = {v["pid"] for v in signal_crashed_workers.values() if v.get("pid") is not None}
+        cleanup_complete = _cleanup_is_complete(cleanup_receipt, backend, netem_ctx=None, crashed_pids=crashed_pids)
         if not cleanup_complete:
             result.update(status="aborted", runtime_status="aborted",
                           reason=result["reason"] or "cleanup_incomplete")
@@ -4018,7 +4092,8 @@ def run_topology(program, config, output_dir, *, backend=None):
             result.update(status=failure_status, runtime_status=failure_status, reason=str(exc))
             emit("runtime_abort", reason=str(exc))
         cleanup_complete = _cleanup_is_complete(
-            cleanup_receipt, backend, netem_ctx, netem_required=netem_cleanup_required)
+            cleanup_receipt, backend, netem_ctx, netem_required=netem_cleanup_required,
+            crashed_pids=crashed_pids)
         if not cleanup_complete and result["status"] != "aborted":
             result.update(status="aborted", runtime_status="aborted",
                           reason=result["reason"] or "cleanup_incomplete")
@@ -4037,7 +4112,8 @@ def run_topology(program, config, output_dir, *, backend=None):
         # Final raw assertion is made only after restore and lease disposition.
         # A release exception cannot fall through to a successful runtime_end.
         cleanup_complete = _cleanup_is_complete(
-            cleanup_receipt, backend, netem_ctx, netem_required=netem_cleanup_required)
+            cleanup_receipt, backend, netem_ctx, netem_required=netem_cleanup_required,
+            crashed_pids=crashed_pids)
         if result["status"] == "aborted":
             state_boundary("aborted_cleanup")
         # A provisional end-of-program exemption must survive the entire worker

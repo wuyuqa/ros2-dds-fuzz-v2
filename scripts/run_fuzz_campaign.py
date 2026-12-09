@@ -13,6 +13,7 @@ not execution evidence and never satisfies the stop condition.
 import argparse
 import json
 import math
+import os
 import time
 import uuid
 from pathlib import Path
@@ -82,7 +83,11 @@ def main(argv=None):
                         help="stop on any named SUT anomaly, supported or not")
     parser.add_argument("--resume-from", type=Path,
                         help="checkpoint.json to continue from before the first new cycle")
+    parser.add_argument("--allow-dirty-source", action="store_true",
+                        help="exploratory opt-in: allow dirty working tree while still checking behavior_tree_sha256 stability")
     args = parser.parse_args(argv)
+    if args.allow_dirty_source:
+        os.environ["R2F_EXPLORATORY_ALLOW_DIRTY"] = "1"
 
     if args.max_cycles < 1:
         parser.error("--max-cycles must be >= 1")

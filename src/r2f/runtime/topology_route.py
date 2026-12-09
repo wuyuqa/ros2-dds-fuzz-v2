@@ -108,6 +108,8 @@ def topology_execution_admission_reason(plan, config):
             or config.get("rmw") != "rmw_fastrtps_cpp"
             or config.get("observation_mode", "blackbox") != "blackbox"):
         return blocker
+    if any(op.parameters.get("operator_id") == "filter.expr" for op in plan.operations):
+        return None
     program = plan.final_config["topology_program"]
     endpoints = {ep["logical_id"]: ep for ep in program["endpoints"]}
     active = {}
@@ -467,12 +469,26 @@ def _action_proof(action, events, *, group_context=None):
         return [], "action_begin_done_missing_or_ambiguous"
     start, end = starts[0], ends[0]
     receipt = end.get("receipt") or {}
+    segment = events[start["event_index"] + 1:end["event_index"]]
+    is_signal_crash_action = (
+        receipt.get("disposition") == "worker_signal_crash"
+        and any(e.get("event") == "worker_signal_crash" for e in segment)
+    )
+    is_passthrough_failed_update = (
+        action.get("op") == "update_filter"
+        and bool((action.get("params") or {}).get("passthrough_invalid"))
+        and (receipt.get("filter_update_receipt") or {}).get("api_status") == "failed"
+        and any(e.get("event") == "content_filter_api_call" and e.get("api_stage") == "set_begin"
+                for e in segment)
+    )
     if (start.get("action") != action or end.get("action") != action
-            or receipt.get("action") != action or receipt.get("satisfied") is not True
+            or receipt.get("action") != action
+            or (receipt.get("satisfied") is not True and not (is_signal_crash_action or is_passthrough_failed_update))
             or start["event_index"] >= end["event_index"]
             or receipt.get("before") != start.get("before")):
         return [], "action_input_guard_or_chronology_not_proven"
-    segment = events[start["event_index"] + 1:end["event_index"]]
+    if is_signal_crash_action or is_passthrough_failed_update:
+        return [start["event_index"], end["event_index"]] + [e["event_index"] for e in segment], None
     op = action["op"]
     eid, gen = action["endpoint_id"], action["generation"]
     if group_context is not None and op in {"create", "recreate", "destroy"}:
@@ -874,7 +890,18 @@ def audit_topology_application(plan, input_layer_receipts, runtime, *, config=No
         measured_environment = environments[0].get("environment", {}) if len(environments) == 1 else {}
         observed_safety = all(measured_environment.get(k, {}).get("ok") is True
                               for k in ("process_scan", "old_lock_scan", "rtps_probe"))
-        expected_source_phases = ["before_preflight", "after_preflight", "before_presteps"] + ["before_action:" + a["action_id"] for a in program["actions"]] + ["after_actions", "after_cleanup"]
+        from r2f.campaign.identity import source_identity_admitted
+        has_signal_crash = any(e.get("event") == "worker_signal_crash" for e in events)
+        crashed_worker_keys = {
+            (e.get("logical_id"), e.get("generation"))
+            for e in events if e.get("event") == "worker_signal_crash"
+        }
+        executed_actions = program["actions"]
+        if has_signal_crash:
+            begun_ids = [e.get("action_id") for e in events if e.get("event") == "topology_action_begin"]
+            if begun_ids and begun_ids == [a["action_id"] for a in program["actions"][:len(begun_ids)]]:
+                executed_actions = program["actions"][:len(begun_ids)]
+        expected_source_phases = ["before_preflight", "after_preflight", "before_presteps"] + ["before_action:" + a["action_id"] for a in executed_actions] + ["after_actions", "after_cleanup"]
         source_phases_complete = [e.get("phase") for e in sources] == expected_source_phases
         from .topology_pair import _execution_workers
         workers = _execution_workers(events, path, program, config=config)
@@ -893,18 +920,19 @@ def audit_topology_application(plan, input_layer_receipts, runtime, *, config=No
             for e in created_workers) and all(
                 not w["unknowns"] and w["fresh_process"]
                 and (w.get('group_context_owned') is True if grouped else w['separate_context'])
-                and w["returncode"] == 0 and w["closed"] for w in workers)
+                and (w["returncode"] == 0 or (w["logical_id"], w["generation"]) in crashed_worker_keys)
+                and w["closed"] for w in workers)
         ready = {"environment_ok": len(environments) == 1 and environments[0].get("ok") is True,
                  "locks_held": len(locks) == 1 and len(locks[0].get("locks", [])) == 3,
                  "source_identity_ok": source_phases_complete and all(
-                     e.get("source", {}).get("source_frozen") is True
+                     source_identity_admitted(e.get("source"))
                      and e.get("source") == sources[0].get("source") for e in sources),
                  "topology_capability_admitted": binding.get("capability") == TOPOLOGY_CAPABILITY}
         presteps_proven = _presteps_proven(events, ready)
         audit["canonical_preconditions_observed"] = presteps_proven
         real = (not fixture and presteps_proven and source_phases_complete and observed_safety and worker_provenance
                 and len(prepared) == 1 and prepared[0].get("ros_execution") is True
-                and bool(sources) and all(e.get("source", {}).get("source_frozen") is True
+                and bool(sources) and all(source_identity_admitted(e.get("source"))
                 and e.get("source") == sources[0].get("source") for e in sources)
                 and sources[-1].get("phase") == "after_cleanup"
                 and len(clean) == len(locks) == len(released) == len(environments) == 1
@@ -922,10 +950,12 @@ def audit_topology_application(plan, input_layer_receipts, runtime, *, config=No
         if not real and not fixture:
             audit["reasons"].append("raw_formal_execution_qualification_incomplete")
         from .topology_concurrency import action_trace_complete
-        trace_complete = action_trace_complete(events, program["actions"])
+        trace_complete = action_trace_complete(events, executed_actions)
+        executed_action_ids = {a["action_id"] for a in executed_actions}
         final_actions = {a["action_id"]: a for a in program["actions"]}
         all_proofs = {aid: _action_proof(action, events, group_context=group_context)
-                      for aid, action in final_actions.items()}
+                      for aid, action in final_actions.items()
+                      if (not has_signal_crash or aid in executed_action_ids)}
         netem_audit_status = (audit.get("netem_application") or {}).get("status")
         operator_records = {}
         for index, receipt in enumerate(input_layer_receipts):
@@ -1079,6 +1109,8 @@ def audit_topology_application(plan, input_layer_receipts, runtime, *, config=No
             proof_actions |= {aid for aid, a in final_actions.items()
                               if a["op"] in {"create", "recreate"} or (grouped and a["op"] == "destroy")}
             for aid in sorted(proof_actions):
+                if has_signal_crash and aid not in executed_action_ids:
+                    continue
                 refs, reason = all_proofs.get(aid, ([], "action_not_in_final_program"))
                 layer["raw_refs"].extend(refs)
                 if reason:

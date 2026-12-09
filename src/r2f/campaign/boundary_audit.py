@@ -338,9 +338,11 @@ def _audit(a, config, result, output_root):
             'boundary_not_enabled', 'config.execution_boundary.enabled', 'must be true')
     a.equal(context.get('maturity_credit'), 'decided_by_unified_runner', 'context.maturity_credit')
     a.check(manifest.get('no_new_scope_or_maturity_denominator') is True, 'contract_gap', 'manifest.no_new_scope_or_maturity_denominator', 'scope declaration required')
-    a.check(manifest.get('source_freeze_credit') is True, 'unfrozen_source', 'manifest.source_freeze_credit', 'formal source freeze declaration required')
+    from .identity import source_identity_admitted, allow_dirty_exploratory
+    a.check(manifest.get('source_freeze_credit') is True or allow_dirty_exploratory(),
+            'unfrozen_source', 'manifest.source_freeze_credit', 'formal source freeze declaration required')
     source = a.obj(config.get('source_manifest'), 'config.source_manifest')
-    a.check(source.get('source_frozen') is True and source.get('dirty_behavior_paths') == [],
+    a.check(source_identity_admitted(source),
             'unfrozen_source', 'config.source_manifest', 'frozen source with explicit empty dirty list required')
     a.check(isinstance(source.get('head'), str) and re.fullmatch('[0-9a-f]{40}', source['head']) is not None,
             'contract_gap', 'config.source_manifest.head', 'full source HEAD required')

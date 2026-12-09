@@ -887,6 +887,15 @@ _TOPOLOGY_STRING_FILTERS = (
     ("data = 'r2f'", []),
     ("data = %0", ["'r2f'"]),
 )
+STRING_BOUNDARY_LENGTHS = (0, 1, 254, 255, 256, 512)
+_TOPOLOGY_BOUNDARY_FILTERS = {
+    "boundary_suffix": ("data LIKE %0", ["'%AA'"]),
+    "boundary_contains": ("data LIKE %0", ["'%L04SENTINEL9B3D%'"]),
+}
+_TOPOLOGY_PASSTHROUGH_FILTERS = {
+    "type_mismatch": ("data = 123", []),
+    "syntax_invalid": ("data ==", []),
+}
 
 
 def _topology_filter_endpoint_index(slot, document):
@@ -945,6 +954,8 @@ def _op_filter_expr(document, surface, slot, rng, context):
                 else ["empty", "valid", "invalid"])
     name = variants[rng.randrange(len(variants))]
     max_length = slot.domain.get("max_length", 1024)
+    passthrough_invalid = False
+    state_transition = False
     if name == "empty":
         value, parameters = "", []
     elif name == "invalid":
@@ -957,15 +968,86 @@ def _op_filter_expr(document, surface, slot, rng, context):
         # Preserve the pre-existing non-topology input domain. Its schemas are
         # not endpoint declarations, so it is not used for topology claims.
         value, parameters = "seq >= %0", ["1"]
+    elif name in _TOPOLOGY_BOUNDARY_FILTERS and topology:
+        value, parameters = _TOPOLOGY_BOUNDARY_FILTERS[name]
+        parameters = copy.deepcopy(parameters)
+    elif name in _TOPOLOGY_PASSTHROUGH_FILTERS and topology:
+        value, parameters = _TOPOLOGY_PASSTHROUGH_FILTERS[name]
+        parameters = copy.deepcopy(parameters)
+        passthrough_invalid = True
+    elif name == "state_transition_invalid" and topology:
+        value, parameters = "", []
+        passthrough_invalid = True
+        state_transition = True
     else:
         raise MutationRefused(f"unknown filter variant: {name}", {"slot_id": slot.slot_id})
     if topology:
         index = _topology_filter_endpoint_index(slot, document)
         endpoint = document["endpoints"][index]
-        endpoint["filter"] = {"expression": value, "parameters": parameters,
-                              "evaluation": None}
+        if state_transition:
+            # Keep the target reader initially unfiltered (no ContentFilteredTopic)
+            # so the dynamic update exercises the unfiltered -> filtered transition
+            # via public set_content_filter immediately after initial creation/discovery,
+            # followed by publish/snapshot.
+            endpoint.pop("filter", None)
+            reader_id = endpoint["logical_id"]
+            actions = document.setdefault("actions", [])
+            used_ids = {a["action_id"] for a in actions}
+            writer = next((e for e in document["endpoints"] if e.get("role") == "writer"), None)
+            insert_at = len(actions)
+            for idx, act in enumerate(actions):
+                if act.get("op") not in ("create", "barrier"):
+                    insert_at = idx
+                    break
+            prefix = actions[:insert_at]
+            last_id = prefix[-1]["action_id"] if prefix else None
+            update_id = "cft_invalid_transition"
+            while update_id in used_ids:
+                update_id += "_x"
+            used_ids.add(update_id)
+            deps = [last_id] if last_id else []
+            new_actions = list(prefix)
+            new_actions.append({
+                "action_id": update_id, "op": "update_filter",
+                "endpoint_id": reader_id, "generation": 1,
+                "params": {"expression": "data = 123", "parameters": [],
+                           "passthrough_invalid": True},
+                "depends_on": deps,
+            })
+            prev_id = update_id
+            if writer is not None:
+                writer_id = writer["logical_id"]
+                pub_id = "cft_post_invalid_publish"
+                while pub_id in used_ids:
+                    pub_id += "_x"
+                used_ids.add(pub_id)
+                new_actions.append({
+                    "action_id": pub_id, "op": "publish_batch",
+                    "endpoint_id": writer_id, "generation": 1,
+                    "params": {"count": 1, "start_sequence": 0,
+                               "payload": "POST_INVALID_PROBE"},
+                    "depends_on": [prev_id],
+                })
+                prev_id = pub_id
+            snap_id = "cft_post_invalid_snapshot"
+            while snap_id in used_ids:
+                snap_id += "_x"
+            new_actions.append({
+                "action_id": snap_id, "op": "snapshot",
+                "endpoint_id": None, "generation": None,
+                "params": {"label": "post-invalid-filter"},
+                "depends_on": [prev_id],
+            })
+            document["actions"] = new_actions
+            changes = {"actions": copy.deepcopy(document["actions"])}
+        else:
+            filter_spec = {"expression": value, "parameters": parameters,
+                           "evaluation": None}
+            if passthrough_invalid:
+                filter_spec["passthrough_invalid"] = True
+            endpoint["filter"] = filter_spec
+            changes = {f"endpoints[{index}].filter": copy.deepcopy(endpoint["filter"])}
         expected = "expect_guard_reject" if name == "invalid" else "expect_pass"
-        changes = {f"endpoints[{index}].filter": copy.deepcopy(endpoint["filter"])}
     else:
         _set_slot_value(document, slot, value)
         changes = {slot.input_path: value}
@@ -973,6 +1055,7 @@ def _op_filter_expr(document, surface, slot, rng, context):
     return changes, expected, {"guard_disposition": expected, "filter_variant": name}, {
         "status": "rejected" if name == "invalid" and topology else "applicable",
         "filter_variant": name,
+        **({"passthrough_invalid": True} if passthrough_invalid else {}),
         "execution_evidence": False,
         "candidate_eligible": False,
     }
@@ -1784,7 +1867,8 @@ def participant_refresh_episode_program():
 
 
 def corpus_v2(*, include_catalog=True, seed=0, include_concurrent=False, include_cft_matrix=False,
-              include_episode=False, include_participant_refresh=False, include_cft_lifecycle=False):
+              include_episode=False, include_participant_refresh=False, include_cft_lifecycle=False,
+              include_cft_boundary=False):
     """Offline seed corpus: legal, boundary, environment and guard seeds.
 
     The manifest separates ``authored`` entries from ``pending`` runtime
@@ -1862,6 +1946,16 @@ def corpus_v2(*, include_catalog=True, seed=0, include_concurrent=False, include
         entries.append(entry)
         manifest.append({"seed_id": entry["seed_id"], "surface_id": "S1.topology",
             "status": "authored", "kind": "cft_lifecycle",
+            "expected_disposition": "expect_pass", "content_sha256": entry["content_sha256"]})
+
+    if include_cft_boundary:
+        from .topology_cft_matrix import CFT_BOUNDARY_SEED, cft_boundary_program
+        entry = _seed_entry("S1.topology", CFT_BOUNDARY_SEED,
+            cft_boundary_program(), "cft_boundary", "expect_pass",
+            "authored 1W2R CFT boundary-length input; actual effects require raw evidence")
+        entries.append(entry)
+        manifest.append({"seed_id": entry["seed_id"], "surface_id": "S1.topology",
+            "status": "authored", "kind": "cft_boundary",
             "expected_disposition": "expect_pass", "content_sha256": entry["content_sha256"]})
 
     # Environment / guard seeds are built through topology_model's own

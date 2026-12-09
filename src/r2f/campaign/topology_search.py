@@ -18,7 +18,11 @@ SELECTORS = {
     "relation.pair": {"pair": {"RR", "RB", "BB", "BR"}},
     "timing.shift": {"offset_sec": None},
     "lease.value": {"special_class": {"zero", "finite", "infinite"}},
-    "filter.expr": {"filter_variant": {"valid", "invalid", "empty"}},
+    "filter.expr": {"filter_variant": {
+        "valid", "invalid", "empty",
+        "boundary_suffix", "boundary_contains",
+        "type_mismatch", "syntax_invalid", "state_transition_invalid",
+    }},
 }
 
 

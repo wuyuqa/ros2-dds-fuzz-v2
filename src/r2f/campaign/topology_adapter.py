@@ -34,6 +34,63 @@ _TOOL_EVENTS = {"worker_error", "worker_command_error", "worker_unexpected_exit"
 _LINEAGE = ("logical_id", "generation", "pid", "process_start_ticks", "endpoint_generation")
 
 
+_PUBLIC_API_EVENTS = frozenset({
+    "endpoint_created", "content_filter_api_call", "content_filter_state_api_call",
+    "content_filter_dynamic_update", "content_filter_initial_submitted",
+    "endpoint_identity_snapshot", "send", "receive", "match_snapshot",
+    "graph_snapshot", "liveliness_asserted", "command_done",
+})
+
+
+def _is_signal_returncode(rc):
+    return isinstance(rc, int) and not isinstance(rc, bool) and (rc < 0 or rc >= 128)
+
+
+def _detect_sut_signal_crashes(events, tokens, ref):
+    """Detect POSIX signal crashes on real ROS workers after a public API call."""
+    crashes = []
+    crash_markers = {}
+    for event in events:
+        if event.get("event") == "worker_signal_crash":
+            key = (event.get("logical_id"), event.get("generation"))
+            crash_markers.setdefault(key, event)
+    exits = [e for e in events if e.get("event") == "topology_worker_exit"]
+    if not exits:
+        exits = [e for e in events if e.get("event") == "process_exit"]
+    for exit_event in exits:
+        rc = exit_event.get("returncode")
+        if not _is_signal_returncode(rc):
+            continue
+        eid, gen = exit_event.get("logical_id"), exit_event.get("generation")
+        token = tokens.get((eid, gen))
+        if token is None or token.get("fixture") is True or token.get("real_ros") is not True:
+            continue
+        prior_api = [
+            e for e in events
+            if e["event_index"] < exit_event["event_index"]
+            and e.get("logical_id") == eid and e.get("generation") == gen
+            and e.get("event") in _PUBLIC_API_EVENTS
+        ]
+        if not prior_api:
+            continue
+        last_api = prior_api[-1]
+        marker = crash_markers.get((eid, gen))
+        sig = -rc if rc < 0 else rc - 128
+        crashes.append({
+            "logical_id": eid,
+            "generation": gen,
+            "endpoint_gid": token.get("endpoint_gid"),
+            "pid": exit_event.get("pid", token.get("pid")),
+            "returncode": rc,
+            "signal": sig,
+            "exit_ref": ref(exit_event),
+            "last_api_event": last_api["event"],
+            "last_api_ref": ref(last_api),
+            "action_id": marker.get("action_id") if marker is not None else None,
+        })
+    return crashes
+
+
 def _require(condition, reason):
     if not condition:
         raise ValueError(reason)
@@ -447,19 +504,30 @@ class _Audit:
     def actions(self):
         begins = [e for e in self.events if e["event"] == "topology_action_begin"]
         dones = [e for e in self.events if e["event"] == "topology_action_done"]
-        _require([e.get("action") for e in begins] == self.program["actions"]
-                 and [e.get("action") for e in dones] == self.program["actions"],
+        has_signal_crash = any(e.get("event") == "worker_signal_crash" for e in self.events)
+        expected_actions = self.program["actions"]
+        if has_signal_crash and len(begins) == len(dones) and 1 <= len(begins) <= len(expected_actions):
+            expected_actions = expected_actions[:len(begins)]
+        _require([e.get("action") for e in begins] == expected_actions
+                 and [e.get("action") for e in dones] == expected_actions,
                  "action_trace_extra_missing_or_reordered")
         previous = self.begin
-        for i, action in enumerate(self.program["actions"]):
+        for i, action in enumerate(expected_actions):
             aid = action["action_id"]
             begin = _one(self.events, "topology_action_begin", action_id=aid)
             done = _one(self.events, "topology_action_done", action_id=aid)
             receipt = done.get("receipt")
             rejected = isinstance(receipt, dict) and receipt.get("disposition") in {"guard_reject", "capability_reject"}
-            physical_before = self.action_before(action, begin, require_success=not rejected)
+            crashed = isinstance(receipt, dict) and receipt.get("disposition") == "worker_signal_crash"
+            passthrough_failed = (
+                action["op"] == "update_filter"
+                and bool((action.get("params") or {}).get("passthrough_invalid"))
+                and isinstance(receipt, dict)
+                and (receipt.get("filter_update_receipt") or {}).get("api_status") == "failed"
+            )
+            physical_before = self.action_before(action, begin, require_success=not (rejected or crashed or passthrough_failed))
             group = action.get("params", {}).get("concurrency_group")
-            prev_group = (self.program["actions"][i - 1].get("params", {}).get("concurrency_group") if i else None)
+            prev_group = (expected_actions[i - 1].get("params", {}).get("concurrency_group") if i else None)
             if group is not None and group == prev_group:
                 from r2f.runtime.topology_concurrency import audit_concurrency
                 audit_concurrency(self.events, self.program["actions"], group)
@@ -480,6 +548,15 @@ class _Audit:
                      and all(isinstance(r, dict) and _text(r.get("id"))
                              and r.get("status") in {"satisfied", "unsatisfied", "unknown"}
                              for r in receipt["requires"]), "action_state_or_requires_missing")
+            if crashed or passthrough_failed:
+                after = _one([e for e in self.events if begin["event_index"] < e["event_index"] < done["event_index"]],
+                             "state_step_after", step_id="action:" + aid)
+                self.action_receipts.append({"action_id": aid, "before": snapshot(receipt["before"]),
+                    "after": snapshot(receipt["after"]), "requires": snapshot(receipt["requires"]),
+                    "terminal": receipt["disposition"], "raw_begin": self.ref(begin), "raw_after": self.ref(after),
+                    "raw_done": self.ref(done)})
+                previous = done
+                continue
             if rejected:
                 before, guard, after = self.rejected_action(action, begin, done, receipt, physical_before)
                 self.action_receipts.append({"action_id": aid, "before": snapshot(receipt["before"]),
@@ -658,10 +735,10 @@ def _source_qualification(audit, *, before=None, capture_source=None):
     action completion, and cleanup; source-equal bookends alone are not proof.
     """
     source = audit.config.get("source_manifest")
-    if audit.fixture or not isinstance(source, dict) or source.get("source_frozen") is not True:
+    from .identity import source_manifest, source_identity_admitted
+    if audit.fixture or not source_identity_admitted(source):
         return False
     try:
-        from .identity import source_manifest
         if capture_source is None:
             _require(source == source_manifest(Path(source["source_repo"])), "source_changed")
         else:
@@ -1589,6 +1666,20 @@ def facts_from_events(events, runtime, config, *, capture_source=None):
             facts["guard_rejected_by"] = "harness"
             facts["guard_refs"] = [a.ref(e) for e in guard]
         facts["endpoint_lineage"] = a.identity()
+        crashes = _detect_sut_signal_crashes(a.events, a.tokens, a.ref)
+        facts["sut_signal_crashes"] = crashes
+        facts["sut_signal_crash"] = crashes[0] if crashes else None
+        if crashes:
+            crashed_eids = {c["logical_id"] for c in crashes}
+            non_crash_failures = [
+                a.ref(e) for e in a.events
+                if e["event"] in _TOOL_EVENTS
+                and e["event"] not in {"worker_unexpected_exit", "runtime_abort"}
+                and not (e["event"] == "worker_error"
+                         and (e.get("logical_id") is None or e.get("logical_id") in crashed_eids))
+            ]
+            facts["tool_error"] = bool(non_crash_failures)
+            facts["tool_error_refs"] = non_crash_failures
         if a.group_lineage is not None:
             facts['participant_group_observations'] = snapshot(a.group_lineage['observations'])
             facts['participant_group_relation'] = {
@@ -1725,9 +1816,11 @@ def facts_from_events(events, runtime, config, *, capture_source=None):
                 and a.end.get("cleanup_complete") is True)
         else:
             exits = [e for e in a.events if e["event"] == "topology_worker_exit"]
+            crashed_keys = {(c["logical_id"], c["generation"]) for c in facts.get("sut_signal_crashes") or []}
             facts["process_healthy"] = (not facts["tool_error"] and len(exits) == len(a.tokens)
                 and len({tuple(e.get(k) for k in _LINEAGE) for e in exits}) == len(exits)
-                and all(e.get("returncode") == 0 and (e.get("logical_id"), e.get("generation")) in a.tokens
+                and all((e.get("returncode") == 0 or (e.get("logical_id"), e.get("generation")) in crashed_keys)
+                        and (e.get("logical_id"), e.get("generation")) in a.tokens
                         and all(e.get(k) == a.tokens[(e["logical_id"], e["generation"])][k] for k in _LINEAGE)
                         for e in exits) and a.end.get("cleanup_complete") is True)
         # Precondition execution is separately checked against the actual target

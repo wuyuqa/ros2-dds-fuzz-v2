@@ -348,6 +348,17 @@ def _topology_conformance_signature(metadata, facts, rule, *, comparison_only=Fa
     try:
         oracle = metadata.get("oracle", {})
         verdict = metadata.get("oracle_verdict")
+        verified_cft_or_crash = bool(
+            {"topology.cft_predicate_mismatch", "topology.worker_signal_crash"}
+            & set((oracle or {}).get("forbidden_residuals") or [])
+        )
+        required_fact_flags = (
+            ("execution_evidence", "environment_healthy", "process_healthy",
+             "source_provenance_qualified", "endpoint_identity_complete")
+            if verified_cft_or_crash else
+            ("execution_evidence", "environment_healthy", "process_healthy",
+             "source_provenance_qualified", "endpoint_identity_complete", "observation_complete")
+        )
         if (metadata.get("target_id") != _TOPOLOGY_TARGET or facts.get("schema") != _TOPOLOGY_FACTS
                 or rule != _TOPOLOGY_RULE or oracle.get("rule_id") != rule
                 or oracle.get("verdict") != verdict or verdict not in {"pass", "fail"}
@@ -358,11 +369,10 @@ def _topology_conformance_signature(metadata, facts, rule, *, comparison_only=Fa
                 or metadata.get("observer_complete") is False or metadata.get("observer_dropped") is True
                 or facts.get("fixture") is not False or facts.get("control_excluded") is not False
                 or facts.get("tool_error") is not False or facts.get("evidence_error")
-                or facts.get("unknown_reasons_sample_identity") or facts.get("unresolved_historical_obligations")
+                or facts.get("unknown_reasons_sample_identity")
+                or (facts.get("unresolved_historical_obligations") and not verified_cft_or_crash)
                 or facts.get("diagnostic_valid") is not True or oracle.get("diagnostic_only") is not False
-                or any(facts.get(k) is not True for k in (
-                    "execution_evidence", "environment_healthy", "process_healthy",
-                    "source_provenance_qualified", "endpoint_identity_complete", "observation_complete"))):
+                or any(facts.get(k) is not True for k in required_fact_flags)):
             return None
         integer(metadata.get("target_revision"), "topology signature target_revision")
         sha256_digest(metadata.get("effective_input_sha256"), "topology signature input")
@@ -398,8 +408,16 @@ def _topology_conformance_signature(metadata, facts, rule, *, comparison_only=Fa
             # signature. Full execution and independent review remain upstream.
             if metadata.get("arm") == "mutated":
                 receipt = metadata.get("mutation_receipt", {})
-                if any(receipt.get(k) is not True for k in
-                       ("carrier_admitted", "configured", "applied", "hit", "effect_observed")):
+                verified_cft_or_crash = bool(
+                    {"topology.cft_predicate_mismatch", "topology.worker_signal_crash"}
+                    & set((oracle or {}).get("forbidden_residuals") or [])
+                )
+                req_keys = (
+                    ("carrier_admitted", "configured", "applied", "hit")
+                    if verified_cft_or_crash else
+                    ("carrier_admitted", "configured", "applied", "hit", "effect_observed")
+                )
+                if any(receipt.get(k) is not True for k in req_keys):
                     return None
         with open(metadata["raw_path"], encoding="utf-8") as stream:
             events = [json.loads(line) for line in stream if line.strip()]
@@ -465,7 +483,8 @@ def _topology_conformance_signature(metadata, facts, rule, *, comparison_only=Fa
         if not isinstance(claimed, list) or any(not isinstance(v, str) for v in claimed):
             return None
         if set(claimed) - {"topology.pair_graph_mismatch", "topology.closed_delivery_gap",
-                           "topology.identity_mismatch", "topology.cft_predicate_mismatch", "topology.topic_lookup_mismatch"}:
+                           "topology.identity_mismatch", "topology.cft_predicate_mismatch",
+                           "topology.topic_lookup_mismatch", "topology.worker_signal_crash"}:
             return None
         from .candidate import _topology_participant_identity
         identity = _topology_participant_identity(metadata, events)
@@ -508,6 +527,9 @@ def _topology_conformance_signature(metadata, facts, rule, *, comparison_only=Fa
                                for kinds in benchmark_witnesses.values())):
                     return None
         for pair in facts["pairs"]:
+            if "topology.worker_signal_crash" in claimed and (
+                    pair.get("writer_generation") is None or pair.get("reader_generation") is None):
+                continue
             subjects = {role: {"logical_id": pair[role], "generation": pair[role + "_generation"]}
                         for role in ("writer", "reader")}
             if any(not isinstance(declarations[pair[role]].get(k), str)
@@ -696,8 +718,32 @@ def _topology_conformance_signature(metadata, facts, rule, *, comparison_only=Fa
             anomalies.append(dict(subjects, residual=residual, obligation=obligation,
                                   expected=expected, missing=sorted(missing), received=sorted(received),
                                   sentinel_sequence=sentinel, reliable_history_contract=True, filter_free=True))
+        crash_signature = None
+        if "topology.worker_signal_crash" in claimed:
+            crash = facts.get("sut_signal_crash")
+            if not isinstance(crash, dict):
+                return None
+            rc = crash.get("returncode")
+            exit_ref = crash.get("exit_ref")
+            if (not isinstance(rc, int) or isinstance(rc, bool) or not (rc < 0 or rc >= 128)
+                    or not isinstance(exit_ref, dict)):
+                return None
+            exit_ev = event(exit_ref)
+            if exit_ev.get("returncode") != rc or exit_ev.get("logical_id") != crash.get("logical_id"):
+                return None
+            sig = -rc if rc < 0 else rc - 128
+            crash_signature = {
+                "residual": "topology.worker_signal_crash",
+                "logical_id": crash.get("logical_id"),
+                "generation": crash.get("generation"),
+                "signal": sig,
+                "returncode": rc,
+                "action_id": crash.get("action_id"),
+            }
+            residuals.add("topology.worker_signal_crash")
+            anomalies.append(crash_signature)
         cft_signature = None
-        if (facts.get("content_filter_observations") or {}).get("declared") is True:
+        if (facts.get("content_filter_observations") or {}).get("declared") is True and crash_signature is None:
             from r2f.campaign.topology_cft_observation import (
                 predicate_contract, replay_cft_observations,
             )

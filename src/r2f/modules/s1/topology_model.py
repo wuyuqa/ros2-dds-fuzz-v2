@@ -54,7 +54,7 @@ _ACTION_PARAMS = {
     "create": (set(), set()), "destroy": (set(), set()),
     "recreate": (set(), set()), "assert_liveliness": (set(), set()),
     "publish_batch": ({"count", "start_sequence"}, {"interval_sec", "payload", "repeat_data_from", "concurrency_group"}),
-    "update_filter": ({"expression", "parameters"}, set()),
+    "update_filter": ({"expression", "parameters"}, {"passthrough_invalid"}),
     "snapshot": (set(), {"label", "timeout_sec"}),
     "lookup_topic": ({"scope", "name"}, {"native_type_support"}),
     "native_matching_control": ({"control"}, set()),
@@ -241,7 +241,7 @@ def _shape(program):
             f = ep["filter"]
             if ep["role"] != "reader":
                 _error(errors, f"{path}.filter", "role", "content filter belongs to reader")
-            if _object(f, {"expression", "parameters", "evaluation"}, set(), f"{path}.filter", errors):
+            if _object(f, {"expression", "parameters", "evaluation"}, {"passthrough_invalid"}, f"{path}.filter", errors):
                 if not _text(f["expression"], empty=True, limit=1024):
                     _error(errors, f"{path}.filter.expression", "value", "bounded expression text required")
                 if (not isinstance(f["parameters"], list) or len(f["parameters"]) > 16
@@ -249,6 +249,8 @@ def _shape(program):
                     _error(errors, f"{path}.filter.parameters", "value", "bounded string array required")
                 if f["evaluation"] is not None and type(f["evaluation"]) is not bool:
                     _error(errors, f"{path}.filter.evaluation", "value", "expected bool or unknown null")
+                if "passthrough_invalid" in f and type(f["passthrough_invalid"]) is not bool:
+                    _error(errors, f"{path}.filter.passthrough_invalid", "value", "expected boolean passthrough_invalid")
     for role, count in counts.items():
         if count > budget[f"max_{role}s"]:
             _error(errors, "program.endpoints", "budget", f"{role} count exceeds budget")
@@ -328,6 +330,8 @@ def _shape(program):
             if (not isinstance(p["parameters"], list) or len(p["parameters"]) > 16
                     or any(not _text(v, empty=True) for v in p["parameters"])):
                 _error(errors, f"{path}.params.parameters", "value", "bounded string array required")
+            if "passthrough_invalid" in p and type(p["passthrough_invalid"]) is not bool:
+                _error(errors, f"{path}.params.passthrough_invalid", "value", "expected boolean passthrough_invalid")
         if op == "snapshot" and "label" in p and not _text(p["label"], empty=True, limit=128):
             _error(errors, f"{path}.params.label", "value", "bounded label text required")
         if op == "barrier":

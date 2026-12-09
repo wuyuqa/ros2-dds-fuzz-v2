@@ -82,7 +82,7 @@ def activated_environment(config):
                'export LD_LIBRARY_PATH="$5${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; fi; } && '
                'exec /usr/bin/python3 -c "$3"',
                'r2f-environment', str(setup), overlay, code, prefixes, libraries]
-    env = {k: v for k, v in os.environ.items() if k in ('HOME', 'USER', 'LANG', 'LC_ALL', 'TMPDIR', 'PATH')}
+    env = {k: v for k, v in os.environ.items() if k in ('HOME', 'USER', 'LANG', 'LC_ALL', 'TMPDIR', 'PATH', 'MALLOC_PERTURB_')}
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     p = subprocess.run(command, env=env, text=True, capture_output=True, timeout=30)
     if p.returncode:

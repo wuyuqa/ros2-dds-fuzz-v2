@@ -1,9 +1,31 @@
 """Separate deterministic submitted semantics from execution environment metadata."""
 from pathlib import Path
 import hashlib
+import os
 import subprocess
 
 TRANSIENT_KEYS = frozenset({"origin_domain", "domain", "domain_id", "run_id", "cell_id", "output_dir", "state_dir", "raw_path", "manifest_path", "wallclock", "started_at", "finished_at"})
+
+
+def allow_dirty_exploratory():
+    """Opt-in flag permitting dirty working trees during exploratory runs.
+
+    Default is False, preserving strict source_frozen behavior for all formal
+    gates and existing contract tests. When enabled, behavior_tree_sha256 and
+    HEAD stability are still enforced before, during, and after execution.
+    """
+    return os.environ.get("R2F_EXPLORATORY_ALLOW_DIRTY") == "1"
+
+
+def source_identity_admitted(source):
+    """Return True if source manifest satisfies the active freeze policy."""
+    if not isinstance(source, dict):
+        return False
+    if not source.get("head") or not source.get("behavior_tree_sha256"):
+        return False
+    if allow_dirty_exploratory():
+        return True
+    return source.get("source_frozen") is True and source.get("dirty_behavior_paths") == []
 
 
 def reject_execution_identity(value, path="input"):

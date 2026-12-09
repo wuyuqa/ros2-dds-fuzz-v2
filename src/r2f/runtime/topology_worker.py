@@ -174,10 +174,12 @@ def _observe_filter_state(endpoint, emit, *, command, command_id, reader_gid, ph
 
 
 def _update_filter_identity(endpoint, graph, node_name, local_gid, incarnation,
-                            command, emit, *, timeout_sec=1.0, state_observer=None):
+                            command, emit, *, timeout_sec=1.0, state_observer=None,
+                            post_failure_spin=None):
     """Observe a setter's identity change without dispatching executor callbacks."""
     from .filter_backend import ContentFilterAdapter
     command_id = command["command_id"]
+    passthrough_invalid = bool(command.get("passthrough_invalid", False))
     common = {"command": "update_filter", "command_id": command_id,
               "identity_source": "get_subscriptions_info_by_topic",
               "topic": endpoint.topic_name}
@@ -193,10 +195,27 @@ def _update_filter_identity(endpoint, graph, node_name, local_gid, incarnation,
     adapter.attach(endpoint)
     value = adapter.update(command.get("expression"), command.get("parameters"),
                            field_types={"data": "string"},
+                           passthrough_invalid=passthrough_invalid,
                            api_event=lambda stage, **fields: emit(
                                "content_filter_api_call", command="update_filter",
                                command_id=command_id, reader_gid=local_gid,
                                api_stage=stage, api_monotonic_ns=time.monotonic_ns(), **fields))
+    if passthrough_invalid and value.get("api_status") == "failed":
+        after = graph()
+        try:
+            after_gid = _graph_local_gid(after, node_name, "reader")
+            after_type = next(row["topic_type"] for row in after["subscriptions"]
+                              if row.get("node_name") == node_name)
+        except (TopologyBackendError, StopIteration):
+            after_gid = local_gid
+            after_type = before_type
+        emit("endpoint_identity_snapshot", phase="after", endpoint_gid=after_gid,
+             message_type=after_type, **common, **after)
+        emit("content_filter_dynamic_update", command="update_filter", command_id=command_id,
+             reader_gid=after_gid, endpoint_gid=after_gid, before_gid=local_gid,
+             after_gid=after_gid, update_started_ns=started,
+             update_finished_ns=time.monotonic_ns(), filter_receipt=value)
+        return after_gid, incarnation
     deadline = time.monotonic() + timeout_sec
     while True:
         after = graph()
@@ -379,11 +398,15 @@ def _initial_content_filter(value, role):
         raise TopologyUnsupported("content_filter_role_not_supported",
                                   "initial content filtering belongs to a reader")
     if (not isinstance(value, dict)
-            or set(value) - {"expression", "parameters", "evaluation"}
+            or set(value) - {"expression", "parameters", "evaluation", "passthrough_invalid"}
             or not {"expression", "parameters"} <= set(value)):
         raise TopologyUnsupported("content_filter_invalid", "invalid initial filter object",
                                   details={"layer": "filter_specification"})
     expression, parameters = value["expression"], value["parameters"]
+    passthrough_invalid = bool(value.get("passthrough_invalid", False))
+    if "passthrough_invalid" in value and type(value["passthrough_invalid"]) is not bool:
+        raise TopologyUnsupported("content_filter_invalid", "passthrough_invalid must be bool",
+                                  details={"layer": "filter_specification"})
     if not isinstance(expression, str) or len(expression) > 1024:
         raise TopologyUnsupported("content_filter_invalid", "filter expression must be text <=1024",
                                   details={"layer": "expression_type"})
@@ -396,7 +419,8 @@ def _initial_content_filter(value, role):
         raise TopologyUnsupported("content_filter_invalid", "evaluation must be bool or null",
                                   details={"layer": "filter_specification"})
     try:
-        validation = validate_filter(expression, parameters, field_types={"data": "string"})
+        validation = validate_filter(expression, parameters, field_types={"data": "string"},
+                                     passthrough_invalid=passthrough_invalid)
     except RecursionError as exc:
         raise TopologyUnsupported("content_filter_invalid", "filter nesting exceeds harness limit",
                                   details={"layer": "unsupported_feature"}) from exc
@@ -580,6 +604,7 @@ def _create_reader_with_initial_filter(node, message_type, topic, callback, qos,
         return node.create_subscription(message_type, topic, callback, qos, **(
             {"event_callbacks": event_callbacks} if event_callbacks is not None else {})), None
     requested = _initial_content_filter(initial_filter, "reader")
+    passthrough_invalid = bool(isinstance(initial_filter, dict) and initial_filter.get("passthrough_invalid"))
     requested["enabled"] = bool(requested["expression"].strip())
     common = {"scope": "initial_only", "fixture": fixture,
               "execution_evidence": False, "filter_effect_observed": None,
@@ -596,7 +621,8 @@ def _create_reader_with_initial_filter(node, message_type, topic, callback, qos,
         configured=None, configuration_status="unverified", **common))
     try:
         options = content_filter_options(requested["expression"], requested["parameters"],
-                                         options_factory=options_factory)
+                                         options_factory=options_factory,
+                                         passthrough_invalid=passthrough_invalid)
         create = getattr(node, "create_subscription", None)
         if not callable(create):
             raise AttributeError("Node.create_subscription unavailable")
@@ -2904,11 +2930,13 @@ class OfflineTopologyBackend:
         return {"cleanup_status": "closed", "returncode": 0, **identity,
                 "fixture": True, "real_ros": False, "cleanup_scope": "offline_simulated_endpoint"}
 
-    def update_filter(self, handle, expression, parameters):
+    def update_filter(self, handle, expression, parameters, *, passthrough_invalid=False):
         self.command_serial += 1
         value = {"receipt_kind": "filter_update", "api_status": "unavailable_api",
                  "readback_status": "not_attempted", "applied": False,
                  "filter_effect_observed": None, "hit": False, "fixture": True}
+        if passthrough_invalid:
+            value["passthrough_invalid"] = True
         self._emit("content_filter_dynamic_update", command_id=self.command_serial,
                    reader_gid=handle.get("endpoint_gid"), filter_receipt=value,
                    **{k: handle.get(k) for k in ("logical_id", "generation", "pid", "process_start_ticks", "endpoint_generation")})
@@ -3468,24 +3496,29 @@ class RosTopologyBackend:
             raise TopologyBackendError("worker_command_error:" + str(errors[-1].get("error")))
         return command_id
 
-    def update_filter(self, handle, expression, parameters):
-        command_id = self._batch(handle, "update_filter", expression=expression, parameters=parameters)
+    def update_filter(self, handle, expression, parameters, *, passthrough_invalid=False):
+        fields = {"expression": expression, "parameters": parameters}
+        if passthrough_invalid:
+            fields["passthrough_invalid"] = True
+        command_id = self._batch(handle, "update_filter", **fields)
+        rows = [e for e in handle["process"].events if e.get("event") == "content_filter_dynamic_update"
+                and e.get("command_id") == command_id]
+        if len(rows) != 1:
+            raise TopologyBackendError("dynamic_filter_receipt_missing_or_duplicate")
+        receipt = deepcopy(rows[0].get("filter_receipt"))
         from .endpoint_incarnation import validate_filter_identity_update
         try:
             token = validate_filter_identity_update(
                 handle["process"].events,
                 {k: v for k, v in handle.items() if k != "process"}, command_id)
+            identity = {key: token[key] for key in
+                        ("endpoint_gid", "incarnation_ordinal", "identity_valid_after_ns")}
+            handle.update(identity)
+            handle["process"].metadata.update(identity)
         except ValueError as exc:
-            raise TopologyBackendError("filter_identity_validation_failed:" + str(exc)) from exc
-        rows = [e for e in handle["process"].events if e.get("event") == "content_filter_dynamic_update"
-                and e.get("command_id") == command_id]
-        if len(rows) != 1:
-            raise TopologyBackendError("dynamic_filter_receipt_missing_or_duplicate")
-        identity = {key: token[key] for key in
-                    ("endpoint_gid", "incarnation_ordinal", "identity_valid_after_ns")}
-        handle.update(identity)
-        handle["process"].metadata.update(identity)
-        return {"command_id": command_id, "filter_receipt": deepcopy(rows[0].get("filter_receipt")),
+            if not (passthrough_invalid and isinstance(receipt, dict) and receipt.get("api_status") == "failed"):
+                raise TopologyBackendError("filter_identity_validation_failed:" + str(exc)) from exc
+        return {"command_id": command_id, "filter_receipt": receipt,
                 "worker_event": deepcopy(rows[0])}
 
     def publish_concurrent(self, group, requests):

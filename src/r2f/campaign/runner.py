@@ -1951,11 +1951,8 @@ def run_exploratory_cycle(output_dir, *, corpus, feedback, scheduler, profile, r
         stop_reason = abort["reason_code"]
         manifest["abort"] = abort
         _atomic_json(output_dir / "manifest.json", manifest)
-    if not abort and formal_runtime and (
-            source.get("source_frozen") is not True
-            or (runtime_boundary == ISOLATED_RUNTIME or profile.get("runtime_capability") == TOPOLOGY_CAPABILITY) and (
-                source.get("dirty_behavior_paths") != [] or not source.get("head")
-                or not source.get("behavior_tree_sha256"))):
+    from .identity import source_identity_admitted
+    if not abort and formal_runtime and not source_identity_admitted(source):
         abort = {"reason_code": "source_behavior_not_tracked_and_clean_at_HEAD",
                  "detail": "real runtime requires tracked behavior clean at HEAD"}
         stop_reason = abort["reason_code"]

@@ -83,6 +83,19 @@ def evaluate_topology(scenario, facts):
     except ValueError as exc:
         result["reason_codes"] = [str(exc)]
         return _assessed_result(scenario, facts, result)
+    crash = facts.get("sut_signal_crash")
+    if isinstance(crash, dict) and crash.get("returncode") is not None:
+        excluded = facts.get("fixture") is True or facts.get("control_excluded") is True or scenario.arm == "negative"
+        result["diagnostic_only"] = bool(excluded or facts.get("source_provenance_qualified") is not True)
+        result["sut_signal_crash"] = dict(crash)
+        result["fact_values"] = dict(facts.get("fact_values") or {})
+        result.update(
+            verdict="fail",
+            reason_codes=["topology.worker_signal_crash"],
+            forbidden_residuals=["topology.worker_signal_crash"],
+            responsibility_layer="harness" if excluded else "sut_candidate",
+        )
+        return _assessed_result(scenario, facts, result)
     if facts.get("tool_error"):
         result.update(reason_codes=["topology_tool_failure"], responsibility_layer="harness")
         return _assessed_result(scenario, facts, result)
