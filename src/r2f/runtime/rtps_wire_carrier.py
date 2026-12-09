@@ -27,15 +27,23 @@ from typing import Any, Mapping
 
 RTPS_MAGIC = b"RTPS"
 SUBMSG_PAD = 0x01
+SUBMSG_ACKNACK = 0x06
+SUBMSG_HEARTBEAT = 0x07
+SUBMSG_GAP = 0x08
 SUBMSG_INFO_TS = 0x09
 SUBMSG_INFO_DST = 0x0E
+SUBMSG_NACK_FRAG = 0x12
+SUBMSG_HEARTBEAT_FRAG = 0x13
 SUBMSG_DATA = 0x15
 SUBMSG_DATA_FRAG = 0x16
 
-# RTPS DATA / DATA_FRAG flags
+# RTPS DATA / DATA_FRAG / Control flags
 FLAG_ENDIAN_LE = 0x01
 FLAG_INLINE_QOS = 0x02
+FLAG_FINAL = 0x02  # HEARTBEAT / ACKNACK FinalFlag
+FLAG_INFO_TS_INVALID = 0x02  # INFO_TS InvalidateFlag
 FLAG_DATA_PRESENT = 0x04
+FLAG_LIVELINESS = 0x04  # HEARTBEAT LivelinessFlag
 FLAG_KEY_PRESENT = 0x08
 FLAG_FRAG_KEY_PRESENT = 0x04  # In DATA_FRAG, bit 2 (0x04) is KeyFlag
 
@@ -366,6 +374,327 @@ def build_rtps_data_frag_packets(
     return packets
 
 
+@dataclass(frozen=True)
+class RtpsControlTemplate:
+    """Parsed authentic RTPS control submessage (HEARTBEAT or ACKNACK) captured from loopback."""
+
+    submsg_id: int
+    raw_packet: bytes
+    src_port: int
+    dst_port: int
+    header: bytes
+    prefix_submessages: bytes
+    flags: int
+    reader_entity_id: bytes
+    writer_entity_id: bytes
+    count: int
+    first_sn: int | None = None
+    last_sn: int | None = None
+    bitmap_base: int | None = None
+    num_bits: int | None = None
+
+    def to_summary(self) -> dict[str, Any]:
+        return {
+            "submsg_id": self.submsg_id,
+            "src_port": self.src_port,
+            "dst_port": self.dst_port,
+            "header_hex": self.header.hex(),
+            "reader_entity_id": self.reader_entity_id.hex(),
+            "writer_entity_id": self.writer_entity_id.hex(),
+            "count": self.count,
+            "first_sn": self.first_sn,
+            "last_sn": self.last_sn,
+            "bitmap_base": self.bitmap_base,
+            "num_bits": self.num_bits,
+            "raw_len": len(self.raw_packet),
+            "raw_sha256": _sha256_bytes(self.raw_packet),
+        }
+
+
+def classify_rtps_submessages(packet: bytes) -> list[int]:
+    """Return list of RTPS submessage IDs present in a UDP datagram."""
+    if len(packet) < 24 or not packet.startswith(RTPS_MAGIC):
+        return []
+    ids: list[int] = []
+    offset = 20
+    while offset + 4 <= len(packet):
+        sm_id, flags, raw_otn = struct.unpack("<BBH", packet[offset : offset + 4])
+        little_endian = bool(flags & FLAG_ENDIAN_LE)
+        octets_to_next = raw_otn if little_endian else struct.unpack(">H", packet[offset + 2 : offset + 4])[0]
+        ids.append(sm_id)
+        if octets_to_next == 0:
+            break
+        sm_end = offset + 4 + octets_to_next
+        if sm_end > len(packet) or sm_end <= offset:
+            break
+        offset = sm_end
+    return ids
+
+
+def parse_rtps_control_packet(
+    packet: bytes,
+    *,
+    src_port: int = 0,
+    dst_port: int = 0,
+    wanted_submsg_ids: tuple[int, ...] = (SUBMSG_ACKNACK, SUBMSG_HEARTBEAT),
+    require_user_writer: bool = True,
+) -> RtpsControlTemplate | None:
+    """Parse an RTPS 2.x UDP payload and extract the first matching ACKNACK/HEARTBEAT submessage."""
+    if len(packet) < 24 or not packet.startswith(RTPS_MAGIC):
+        return None
+    header = packet[:20]
+    offset = 20
+    while offset + 4 <= len(packet):
+        sm_id, flags, raw_otn = struct.unpack("<BBH", packet[offset : offset + 4])
+        little_endian = bool(flags & FLAG_ENDIAN_LE)
+        endian = "<" if little_endian else ">"
+        octets_to_next = raw_otn if little_endian else struct.unpack(">H", packet[offset + 2 : offset + 4])[0]
+        sm_end = len(packet) if octets_to_next == 0 else offset + 4 + octets_to_next
+        if sm_end > len(packet):
+            return None
+
+        if sm_id in wanted_submsg_ids:
+            body = packet[offset + 4 : sm_end]
+            if sm_id == SUBMSG_HEARTBEAT and len(body) >= 28:
+                reader_eid = body[0:4]
+                writer_eid = body[4:8]
+                if not require_user_writer or writer_eid[3] in (0x02, 0x03):
+                    f_hi, f_lo = struct.unpack(endian + "iI", body[8:16])
+                    l_hi, l_lo = struct.unpack(endian + "iI", body[16:24])
+                    count = struct.unpack(endian + "i", body[24:28])[0]
+                    return RtpsControlTemplate(
+                        submsg_id=sm_id,
+                        raw_packet=packet,
+                        src_port=src_port,
+                        dst_port=dst_port,
+                        header=header,
+                        prefix_submessages=packet[20:offset],
+                        flags=flags,
+                        reader_entity_id=reader_eid,
+                        writer_entity_id=writer_eid,
+                        count=count,
+                        first_sn=(f_hi << 32) | f_lo,
+                        last_sn=(l_hi << 32) | l_lo,
+                    )
+            elif sm_id == SUBMSG_ACKNACK and len(body) >= 24:
+                reader_eid = body[0:4]
+                writer_eid = body[4:8]
+                if not require_user_writer or writer_eid[3] in (0x02, 0x03):
+                    b_hi, b_lo, num_bits = struct.unpack(endian + "iII", body[8:20])
+                    n_words = (num_bits + 31) // 32
+                    cnt_off = 20 + 4 * n_words
+                    count = (
+                        struct.unpack(endian + "i", body[cnt_off : cnt_off + 4])[0]
+                        if cnt_off + 4 <= len(body)
+                        else 0
+                    )
+                    return RtpsControlTemplate(
+                        submsg_id=sm_id,
+                        raw_packet=packet,
+                        src_port=src_port,
+                        dst_port=dst_port,
+                        header=header,
+                        prefix_submessages=packet[20:offset],
+                        flags=flags,
+                        reader_entity_id=reader_eid,
+                        writer_entity_id=writer_eid,
+                        count=count,
+                        bitmap_base=(b_hi << 32) | b_lo,
+                        num_bits=num_bits,
+                    )
+
+        if octets_to_next == 0:
+            break
+        offset = sm_end
+    return None
+
+
+def build_rtps_info_ts_submessage(
+    *,
+    seconds: int = 0,
+    fraction: int = 0,
+    invalid: bool = False,
+    endian: str = "<",
+) -> bytes:
+    """Build an RTPS INFO_TS (0x09) submessage."""
+    flags = (FLAG_ENDIAN_LE if endian == "<" else 0) | (FLAG_INFO_TS_INVALID if invalid else 0)
+    if invalid:
+        return struct.pack(endian + "BBH", SUBMSG_INFO_TS, flags, 0)
+    body = struct.pack(endian + "iI", int(seconds), int(fraction) & 0xFFFFFFFF)
+    return struct.pack(endian + "BBH", SUBMSG_INFO_TS, flags, len(body)) + body
+
+
+def build_rtps_heartbeat_packet(
+    template: RtpsDataTemplate | RtpsControlTemplate,
+    *,
+    first_sn: int,
+    last_sn: int,
+    count: int,
+    flags: int | None = None,
+    reader_entity_id: bytes | None = None,
+    writer_entity_id: bytes | None = None,
+    prefix_submessages: bytes | None = None,
+    keep_prefix_submessages: bool = True,
+) -> bytes:
+    """Build an RTPS HEARTBEAT (0x07) packet (Pub -> Sub)."""
+    fl = FLAG_ENDIAN_LE if flags is None else (flags & 0xFF)
+    endian = "<" if (fl & FLAG_ENDIAN_LE) else ">"
+    r_eid = template.reader_entity_id if reader_entity_id is None else reader_entity_id
+    w_eid = template.writer_entity_id if writer_entity_id is None else writer_entity_id
+    body = (
+        r_eid
+        + w_eid
+        + _pack_seq_num(first_sn, endian)
+        + _pack_seq_num(last_sn, endian)
+        + struct.pack(endian + "i", int(count))
+    )
+    sm = struct.pack(endian + "BBH", SUBMSG_HEARTBEAT, fl, len(body)) + body
+    prefix = (
+        prefix_submessages
+        if prefix_submessages is not None
+        else (template.prefix_submessages if keep_prefix_submessages else b"")
+    )
+    return template.header + prefix + sm
+
+
+def build_rtps_acknack_packet(
+    template: RtpsControlTemplate | RtpsDataTemplate,
+    *,
+    bitmap_base: int,
+    num_bits: int,
+    bitmap_words: list[int] | None = None,
+    count: int = 1,
+    flags: int | None = None,
+    reader_entity_id: bytes | None = None,
+    writer_entity_id: bytes | None = None,
+    header_override: bytes | None = None,
+    include_count: bool = True,
+    keep_prefix_submessages: bool = True,
+) -> bytes:
+    """Build an RTPS ACKNACK (0x06) packet (Sub -> Pub)."""
+    fl = FLAG_ENDIAN_LE if flags is None else (flags & 0xFF)
+    endian = "<" if (fl & FLAG_ENDIAN_LE) else ">"
+    r_eid = template.reader_entity_id if reader_entity_id is None else reader_entity_id
+    w_eid = template.writer_entity_id if writer_entity_id is None else writer_entity_id
+    if bitmap_words is None:
+        n_words = min(8, (max(0, int(num_bits)) + 31) // 32)
+        words = [0x80000000] * n_words
+    else:
+        words = list(bitmap_words)
+    bm_bytes = b"".join(struct.pack(endian + "I", w & 0xFFFFFFFF) for w in words)
+    body = (
+        r_eid
+        + w_eid
+        + _pack_seq_num(bitmap_base, endian)
+        + struct.pack(endian + "I", int(num_bits) & 0xFFFFFFFF)
+        + bm_bytes
+        + (struct.pack(endian + "i", int(count)) if include_count else b"")
+    )
+    sm = struct.pack(endian + "BBH", SUBMSG_ACKNACK, fl, len(body)) + body
+    hdr = template.header if header_override is None else header_override
+    prefix = template.prefix_submessages if keep_prefix_submessages else b""
+    return hdr + prefix + sm
+
+
+def build_rtps_gap_packet(
+    template: RtpsDataTemplate | RtpsControlTemplate,
+    *,
+    gap_start: int,
+    bitmap_base: int,
+    num_bits: int = 0,
+    bitmap_words: list[int] | None = None,
+    flags: int | None = None,
+    reader_entity_id: bytes | None = None,
+    writer_entity_id: bytes | None = None,
+    keep_prefix_submessages: bool = True,
+) -> bytes:
+    """Build an RTPS GAP (0x08) packet (Pub -> Sub)."""
+    fl = FLAG_ENDIAN_LE if flags is None else (flags & 0xFF)
+    endian = "<" if (fl & FLAG_ENDIAN_LE) else ">"
+    r_eid = template.reader_entity_id if reader_entity_id is None else reader_entity_id
+    w_eid = template.writer_entity_id if writer_entity_id is None else writer_entity_id
+    words = [] if bitmap_words is None else list(bitmap_words)
+    bm_bytes = b"".join(struct.pack(endian + "I", w & 0xFFFFFFFF) for w in words)
+    body = (
+        r_eid
+        + w_eid
+        + _pack_seq_num(gap_start, endian)
+        + _pack_seq_num(bitmap_base, endian)
+        + struct.pack(endian + "I", int(num_bits) & 0xFFFFFFFF)
+        + bm_bytes
+    )
+    sm = struct.pack(endian + "BBH", SUBMSG_GAP, fl, len(body)) + body
+    prefix = template.prefix_submessages if keep_prefix_submessages else b""
+    return template.header + prefix + sm
+
+
+def build_rtps_nack_frag_packet(
+    template: RtpsControlTemplate | RtpsDataTemplate,
+    *,
+    writer_sn: int,
+    bitmap_base: int,
+    num_bits: int,
+    bitmap_words: list[int] | None = None,
+    count: int = 1,
+    flags: int | None = None,
+    reader_entity_id: bytes | None = None,
+    writer_entity_id: bytes | None = None,
+    header_override: bytes | None = None,
+    include_count: bool = True,
+    keep_prefix_submessages: bool = True,
+) -> bytes:
+    """Build an RTPS NACK_FRAG (0x12) packet (Sub -> Pub)."""
+    fl = FLAG_ENDIAN_LE if flags is None else (flags & 0xFF)
+    endian = "<" if (fl & FLAG_ENDIAN_LE) else ">"
+    r_eid = template.reader_entity_id if reader_entity_id is None else reader_entity_id
+    w_eid = template.writer_entity_id if writer_entity_id is None else writer_entity_id
+    if bitmap_words is None:
+        n_words = min(8, (max(0, int(num_bits)) + 31) // 32)
+        words = [0x80000000] * n_words
+    else:
+        words = list(bitmap_words)
+    bm_bytes = b"".join(struct.pack(endian + "I", w & 0xFFFFFFFF) for w in words)
+    body = (
+        r_eid
+        + w_eid
+        + _pack_seq_num(writer_sn, endian)
+        + struct.pack(endian + "II", int(bitmap_base) & 0xFFFFFFFF, int(num_bits) & 0xFFFFFFFF)
+        + bm_bytes
+        + (struct.pack(endian + "i", int(count)) if include_count else b"")
+    )
+    sm = struct.pack(endian + "BBH", SUBMSG_NACK_FRAG, fl, len(body)) + body
+    hdr = template.header if header_override is None else header_override
+    prefix = template.prefix_submessages if keep_prefix_submessages else b""
+    return hdr + prefix + sm
+
+
+def build_rtps_heartbeat_frag_packet(
+    template: RtpsDataTemplate | RtpsControlTemplate,
+    *,
+    writer_sn: int,
+    last_fragment_num: int,
+    count: int = 1,
+    flags: int | None = None,
+    reader_entity_id: bytes | None = None,
+    writer_entity_id: bytes | None = None,
+    keep_prefix_submessages: bool = True,
+) -> bytes:
+    """Build an RTPS HEARTBEAT_FRAG (0x13) packet (Pub -> Sub)."""
+    fl = FLAG_ENDIAN_LE if flags is None else (flags & 0xFF)
+    endian = "<" if (fl & FLAG_ENDIAN_LE) else ">"
+    r_eid = template.reader_entity_id if reader_entity_id is None else reader_entity_id
+    w_eid = template.writer_entity_id if writer_entity_id is None else writer_entity_id
+    body = (
+        r_eid
+        + w_eid
+        + _pack_seq_num(writer_sn, endian)
+        + struct.pack(endian + "Ii", int(last_fragment_num) & 0xFFFFFFFF, int(count))
+    )
+    sm = struct.pack(endian + "BBH", SUBMSG_HEARTBEAT_FRAG, fl, len(body)) + body
+    prefix = template.prefix_submessages if keep_prefix_submessages else b""
+    return template.header + prefix + sm
+
+
 # Inline child worker code for isolated namespace execution.
 _SUBSCRIBER_WORKER = r"""
 import json, math, sys, time
@@ -577,6 +906,11 @@ def main():
         rec = {"event": "rx", "ts": round(time.monotonic(), 4), "msg_type": msg_type, **encode_msg(msg_type, msg)}
         print(json.dumps(rec, ensure_ascii=False), flush=True)
     node.create_subscription(cls, topic, cb, qos)
+    health_topic = sys.argv[5] if len(sys.argv) > 5 else ""
+    if health_topic:
+        def hcb(msg):
+            print(json.dumps({"event": "hb_rx", "ts": round(time.monotonic(), 4), "value": msg.data}), flush=True)
+        node.create_subscription(String, health_topic, hcb, QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=16, reliability=ReliabilityPolicy.RELIABLE))
     print(json.dumps({"event": "ready", "ts": round(time.monotonic(), 4)}), flush=True)
     deadline = time.monotonic() + duration
     while time.monotonic() < deadline:
@@ -761,8 +1095,14 @@ def main():
     rclpy.init()
     node = Node("r2f_s5_pub", enable_rosout=False, start_parameter_services=False)
     pub = node.create_publisher(cls, topic, qos)
+    health_topic = sys.argv[6] if len(sys.argv) > 6 else ""
+    hpub = (
+        node.create_publisher(String, health_topic, QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=16, reliability=ReliabilityPolicy.RELIABLE))
+        if health_topic
+        else None
+    )
     deadline = time.monotonic() + 4.0
-    while pub.get_subscription_count() == 0 and time.monotonic() < deadline:
+    while (pub.get_subscription_count() == 0 or (hpub is not None and hpub.get_subscription_count() == 0)) and time.monotonic() < deadline:
         rclpy.spin_once(node, timeout_sec=0.05)
     time.sleep(0.15)
     pub.publish(make_msg(msg_type, "SEED", nonce, 0, variant=variant))
@@ -776,6 +1116,16 @@ def main():
                 rclpy.spin_once(node, timeout_sec=0.05)
                 time.sleep(0.08)
             print(json.dumps({"event": "health_sent", "count": 5}), flush=True)
+        elif cmd.startswith("health_one "):
+            hidx = int(cmd.split(" ", 1)[1])
+            if hpub is not None:
+                hm = String()
+                hm.data = f"HEALTH_{nonce}_{hidx}"
+                hpub.publish(hm)
+            else:
+                pub.publish(make_msg(msg_type, "HEALTH", nonce, hidx, variant="normal"))
+            rclpy.spin_once(node, timeout_sec=0.04)
+            print(json.dumps({"event": "health_one_sent", "idx": hidx}), flush=True)
         elif cmd == "probe_variant":
             pub.publish(make_msg(msg_type, "PROBE", nonce, 0, variant=variant))
             rclpy.spin_once(node, timeout_sec=0.05)
@@ -1214,3 +1564,339 @@ class RtpsWireCarrier:
             "raw_sha256": _sha256_bytes(raw_bytes),
             "raw": raw_data,
         }
+
+    def apply_batch_turbo(
+        self,
+        items: list[Mapping[str, Any]],
+        *,
+        rmw: str,
+        msg_type: str,
+        domain_id: int,
+        ros_setup: str = "/opt/ros/jazzy/setup.bash",
+        idl_overlay_setup: str | None = None,
+        malloc_perturb: str | None = "42",
+        step_wait_sec: float = 0.24,
+    ) -> dict[str, Any]:
+        """Persistent-session turbo batch execution for S5 Depth-2+ evolution (5-10x speedup).
+
+        Reuses a single isolated ``unshare -Urn`` Pub+Sub pair across ``items``
+        (all sharing the same ``msg_type`` and ``rmw``) with non-overlapping
+        sequence offsets. Stops the batch immediately upon any crash, hang,
+        RSS surge, bound violation, or unexpected malformed delivery so the
+        caller can isolate the exact offending step into a standalone capsule.
+        """
+        if msg_type not in SUPPORTED_MSG_TYPES:
+            raise ValueError(f"unsupported S5 msg_type: {msg_type}")
+        src_root = str(Path(__file__).resolve().parents[2])
+        batch_nonce = f"tb_{int(time.time() * 1000) % 1000000:06d}"
+        topic = f"/r2f_s5_{batch_nonce}"
+        max_dur = max(6.0, 2.5 + len(items) * (step_wait_sec + 0.25))
+
+        spec_payload = {
+            "topic": topic,
+            "health_topic": f"{topic}_hb",
+            "msg_type": msg_type,
+            "reliability": "best_effort",
+            "nonce": batch_nonce,
+            "rmw": rmw,
+            "sub_duration_sec": max_dur,
+            "step_wait_sec": step_wait_sec,
+            "malloc_perturb": malloc_perturb,
+            "steps": [
+                {
+                    "step_index": i,
+                    "operator_chain": it.get("operator_chain", it.get("operator_id")),
+                    "expect_invalid": bool(it.get("expect_invalid", True)),
+                    "mutation_spec": dict(it["mutation_spec"]),
+                }
+                for i, it in enumerate(items)
+            ],
+        }
+
+        with tempfile.TemporaryDirectory(prefix="r2f_s5_turbo_") as tmpdir:
+            tmp = Path(tmpdir)
+            spec_path = tmp / "spec.json"
+            result_path = tmp / "result.json"
+            harness_path = tmp / "turbo_harness.py"
+            fastdds_xml = tmp / "fastdds_udpv4.xml"
+
+            spec_path.write_text(json.dumps(spec_payload, indent=2, sort_keys=True) + "\n")
+            harness_path.write_text(_NETNS_TURBO_HARNESS)
+            fastdds_xml.write_text(_FASTDDS_UDPV4_XML)
+
+            env = dict(os.environ)
+            env["RMW_IMPLEMENTATION"] = rmw
+            env["ROS_DOMAIN_ID"] = str(domain_id)
+
+            source_overlay_cmd = ""
+            if idl_overlay_setup and Path(str(idl_overlay_setup)).is_file():
+                source_overlay_cmd = f"source {idl_overlay_setup} && "
+
+            bash_cmd = (
+                "ip link set lo up && "
+                f"source {ros_setup} && "
+                f"{source_overlay_cmd}"
+                f"{sys.executable} {harness_path} {src_root} {spec_path} {result_path} {fastdds_xml}"
+            )
+            started = time.monotonic()
+            proc = subprocess.run(
+                ["unshare", "-Urn", "bash", "-c", bash_cmd],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=max(20.0, max_dur + 12.0),
+                check=False,
+            )
+            elapsed = round(time.monotonic() - started, 4)
+
+            if result_path.exists():
+                out_data = json.loads(result_path.read_text())
+            else:
+                out_data = {
+                    "schema": "r2f.s5-turbo-batch/v1",
+                    "rmw": rmw,
+                    "msg_type": msg_type,
+                    "template_captured": False,
+                    "steps": [],
+                    "harness_error": f"turbo_rc={proc.returncode}: {proc.stderr[-500:]}",
+                }
+        out_data["elapsed_sec"] = elapsed
+        return out_data
+
+
+_NETNS_TURBO_HARNESS = r"""
+import hashlib, json, os, socket, struct, subprocess, sys, threading, time
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from r2f.runtime.rtps_wire_carrier import (
+    _PUBLISHER_WORKER,
+    _SUBSCRIBER_WORKER,
+    _signal_name,
+    parse_rtps_data_packet,
+)
+from r2f.modules.s5.facts import _is_health_event, _is_seed_event
+from r2f.modules.s5.mutators import materialize_wire_packets
+
+def sample_rss(pid):
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    except OSError:
+        return None
+    return None
+
+def _env_for_rmw(base_env, rmw, fastdds_xml_path, malloc_perturb=None):
+    env = dict(base_env)
+    env["RMW_IMPLEMENTATION"] = rmw
+    if rmw == "rmw_fastrtps_cpp":
+        env["FASTDDS_DEFAULT_PROFILES_FILE"] = fastdds_xml_path
+        env["FASTRTPS_DEFAULT_PROFILES_FILE"] = fastdds_xml_path
+    else:
+        env.pop("FASTDDS_DEFAULT_PROFILES_FILE", None)
+        env.pop("FASTRTPS_DEFAULT_PROFILES_FILE", None)
+    if malloc_perturb is not None and str(malloc_perturb) != "":
+        env["MALLOC_PERTURB_"] = str(malloc_perturb)
+    return env
+
+def main():
+    spec = json.loads(Path(sys.argv[2]).read_text())
+    result_path = Path(sys.argv[3])
+    fastdds_xml = sys.argv[4]
+
+    topic = spec["topic"]
+    health_topic = spec.get("health_topic", f"{topic}_hb")
+    msg_type = spec["msg_type"]
+    reliability = spec["reliability"]
+    nonce = spec["nonce"]
+    rmw = spec["rmw"]
+    sub_dur = float(spec["sub_duration_sec"])
+    step_wait = float(spec.get("step_wait_sec", 0.24))
+    malloc_perturb = spec.get("malloc_perturb")
+    steps_spec = spec["steps"]
+
+    captured = []
+    stop_sniff = threading.Event()
+    def sniff_loop():
+        try:
+            sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
+            sock.bind(("lo", 0))
+            sock.settimeout(0.05)
+        except OSError:
+            return
+        try:
+            while not stop_sniff.is_set():
+                try:
+                    frame = sock.recv(65535)
+                except socket.timeout:
+                    continue
+                if len(frame) < 42 or struct.unpack("!H", frame[12:14])[0] != 0x0800:
+                    continue
+                ihl = (frame[14] & 0x0F) * 4
+                if frame[14 + 9] != 17:
+                    continue
+                uo = 14 + ihl
+                if uo + 8 > len(frame):
+                    continue
+                sp, dp, ulen, _ = struct.unpack("!HHHH", frame[uo : uo + 8])
+                pay = frame[uo + 8 : uo + ulen]
+                tpl = parse_rtps_data_packet(pay, src_port=sp, dst_port=dp, require_user_writer=True)
+                if tpl is not None:
+                    captured.append(tpl)
+        finally:
+            sock.close()
+
+    sniffer = threading.Thread(target=sniff_loop, daemon=True)
+    sniffer.start()
+
+    p_sub = subprocess.Popen(
+        [sys.executable, "-c", _SUBSCRIBER_WORKER, topic, msg_type, reliability, str(sub_dur), health_topic],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env=_env_for_rmw(os.environ, rmw, fastdds_xml, malloc_perturb=malloc_perturb),
+    )
+    p_pub = subprocess.Popen(
+        [sys.executable, "-c", _PUBLISHER_WORKER, topic, msg_type, reliability, nonce, "normal", health_topic],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env=_env_for_rmw(os.environ, rmw, fastdds_xml, malloc_perturb=None),
+    )
+
+    rx_lock = threading.Lock()
+    rx_all = []
+    hb_all = []
+    def read_sub():
+        assert p_sub.stdout is not None
+        for line in p_sub.stdout:
+            try:
+                obj = json.loads(line.strip())
+            except json.JSONDecodeError:
+                continue
+            if obj.get("event") == "rx":
+                with rx_lock:
+                    rx_all.append(obj)
+            elif obj.get("event") == "hb_rx":
+                with rx_lock:
+                    hb_all.append(obj)
+    t_sub = threading.Thread(target=read_sub, daemon=True)
+    t_sub.start()
+
+    seed_line = p_pub.stdout.readline() if p_pub.stdout else ""
+    seed_ok = '"seed_sent"' in seed_line
+    if seed_ok:
+        end_w = time.monotonic() + 1.0
+        while time.monotonic() < end_w:
+            with rx_lock:
+                has_seed = any(_is_seed_event(e, msg_type, nonce) for e in rx_all)
+            if captured and has_seed:
+                break
+            time.sleep(0.03)
+    stop_sniff.set()
+    sniffer.join(timeout=1.0)
+
+    template = captured[-1] if captured else None
+    step_results = []
+    if template is not None:
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            next_seq_offset = 1
+            for st in steps_spec:
+                sidx = int(st["step_index"])
+                rss_before = sample_rss(p_sub.pid)
+                with rx_lock:
+                    rx_start = len(rx_all)
+                    hb_start = len(hb_all)
+                mspec = dict(st["mutation_spec"])
+                # Monotonically advancing SN under BEST_EFFORT guarantees immediate rmw_deserialize()
+                # on every step while the separate health_topic avoids any writerSN collision!
+                mspec["seq_offset"] = next_seq_offset
+                pkts = materialize_wire_packets(template, mspec)
+                max_used = max((int(p["seq_num"]) - template.writer_seq_num) for p in pkts) if pkts else next_seq_offset
+                next_seq_offset = max_used + 1
+                for pkt in pkts:
+                    udp.sendto(pkt["bytes"], ("127.0.0.1", template.dst_port))
+                    d_ms = float(pkt.get("delay_ms", 0.0))
+                    if d_ms > 0:
+                        time.sleep(min(d_ms, 8.0) / 1000.0)
+                time.sleep(step_wait)
+                if p_pub.stdin and p_pub.poll() is None:
+                    try:
+                        p_pub.stdin.write(f"health_one {sidx}\n")
+                        p_pub.stdin.flush()
+                    except OSError:
+                        pass
+                h_deadline = time.monotonic() + 0.35
+                health_hit = False
+                injected_evs = []
+                expected_hb = f"HEALTH_{nonce}_{sidx}"
+                while time.monotonic() < h_deadline:
+                    if p_sub.poll() is not None:
+                        break
+                    with rx_lock:
+                        new_evs = rx_all[rx_start:]
+                        new_hbs = hb_all[hb_start:]
+                    injected_evs = [
+                        e for e in new_evs
+                        if (not _is_seed_event(e, msg_type, nonce)) and (not _is_health_event(e, msg_type, nonce))
+                    ]
+                    if any(h.get("value") == expected_hb for h in new_hbs):
+                        health_hit = True
+                        break
+                    time.sleep(0.02)
+
+                rss_after = sample_rss(p_sub.pid)
+                rss_delta = (rss_after - rss_before) if (rss_before is not None and rss_after is not None) else 0
+                crashed = p_sub.poll() is not None and (p_sub.returncode < 0 or p_sub.returncode >= 128)
+                suspicious = (
+                    crashed
+                    or (not health_hit)
+                    or (rss_delta >= 32768)
+                    or (bool(st["expect_invalid"]) and len(injected_evs) > 0)
+                    or any(e.get("bound_violated") for e in injected_evs)
+                )
+                step_results.append({
+                    "step_index": sidx,
+                    "operator_chain": st["operator_chain"],
+                    "packet_count": len(pkts),
+                    "health_ok": health_hit,
+                    "crashed": crashed,
+                    "rss_delta_kb": rss_delta,
+                    "injected_delivery_count": len(injected_evs),
+                    "injected_sample_repr": (injected_evs[0].get("repr") if injected_evs else None),
+                    "suspicious": suspicious,
+                })
+                if suspicious:
+                    # Stop batch immediately so caller can isolate this exact step in single-shot mode!
+                    break
+        finally:
+            udp.close()
+
+    if p_pub.stdin and p_pub.poll() is None:
+        try:
+            p_pub.stdin.write("quit\n")
+            p_pub.stdin.flush()
+        except OSError:
+            pass
+    for p in (p_pub, p_sub):
+        if p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=1.0)
+    t_sub.join(timeout=1.0)
+
+    result_path.write_text(json.dumps({
+        "schema": "r2f.s5-turbo-batch/v1",
+        "rmw": rmw,
+        "msg_type": msg_type,
+        "template_captured": template is not None,
+        "steps_executed": len(step_results),
+        "steps": step_results,
+        "subscriber_returncode": p_sub.returncode,
+        "subscriber_signal": _signal_name(p_sub.returncode),
+    }, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+
+if __name__ == "__main__":
+    main()
+"""

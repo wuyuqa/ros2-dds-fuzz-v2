@@ -72,6 +72,8 @@ def is_s5_replay_report(path: Path) -> bool:
 
 def build_s5_plan(profile: Mapping[str, Any], *, seed: int = 0) -> list[dict[str, Any]]:
     """Expand an S5 profile into an ordered Depth-1 BFS plan (including cross-RMW pairs)."""
+    if profile.get("skip_depth1"):
+        return []
     rmws = list(profile.get("rmws") or ["rmw_fastrtps_cpp", "rmw_cyclonedds_cpp"])
     operators = list(profile.get("operators") or available_s5_operators())
     reliabilities = list(profile.get("reliabilities") or ["reliable"])
@@ -172,6 +174,20 @@ def run_s5_cycle(
     rmws = list(profile.get("rmws") or ["rmw_fastrtps_cpp", "rmw_cyclonedds_cpp"])
     depth1_plan = build_s5_plan(profile, seed=seed)
     continuous_evolution = bool(profile.get("continuous_evolution", False))
+    persistent_turbo = bool(profile.get("persistent_turbo", False))
+    turbo_batch_size = max(2, int(profile.get("turbo_batch_size", 15)))
+    turbo_msg_types = list(
+        profile.get("turbo_msg_types")
+        or [
+            "ParameterEvent",
+            "DiagnosticArray",
+            "ParameterDescriptor",
+            "SolidPrimitive",
+            "NodeEntitiesInfo",
+            "FieldType",
+            "UInt8MultiArray",
+        ]
+    )
     artifact_diet_enabled = bool(profile.get("artifact_diet", True))
     checkpoint_every = max(1, int(profile.get("checkpoint_every", 5)))
     malloc_perturb = profile.get("runtime", {}).get("malloc_perturb")
@@ -218,6 +234,9 @@ def run_s5_cycle(
     stop_reason = "execute_false_planned_only" if not execute else "plan_exhausted"
     depth1_completed_now = 0
     depth2_executed_now = 0
+    turbo_batches_executed = 0
+    turbo_steps_executed = 0
+    turbo_isolated_confirmations = 0
 
     def _save_checkpoint(status_label: str) -> None:
         ckpt_payload = {
@@ -250,6 +269,7 @@ def run_s5_cycle(
 
     if execute:
         global_idx = 0
+        turbo_pair_cursor = 0
         while True:
             if len(executed_results) >= effective_max_inputs:
                 stop_reason = "max_inputs_reached" if continuous_evolution else "plan_exhausted"
@@ -258,10 +278,96 @@ def run_s5_cycle(
                 stop_reason = "wall_clock_cap_reached"
                 break
 
-            item = _next_item(global_idx)
-            if item is None:
-                stop_reason = "plan_exhausted"
-                break
+            # Persistent-session turbo batch path for Depth-2+ once Depth-1 is complete
+            d1_remaining = any(i not in completed_depth1 for i in range(len(depth1_plan)))
+            if (
+                (not d1_remaining)
+                and continuous_evolution
+                and persistent_turbo
+                and hasattr(registry.get_services("wire.cdr_payload_bounds.fuzz_v1").carrier, "apply_batch_turbo")
+            ):
+                pair_idx = turbo_pair_cursor
+                turbo_pair_cursor += 1
+                batch_rmw = rmws[pair_idx % len(rmws)]
+                batch_msg = turbo_msg_types[(pair_idx // len(rmws)) % len(turbo_msg_types)]
+                remain = effective_max_inputs - len(executed_results)
+                bsize = min(turbo_batch_size, remain)
+                batch_items: list[dict[str, Any]] = []
+                for _ in range(bsize):
+                    evo = generate_evolved_case(
+                        rng,
+                        evolution_index=evolution_idx,
+                        rmws=rmws,
+                        seed=seed,
+                        msg_type_override=batch_msg,
+                        rmw_override=batch_rmw,
+                    )
+                    evolution_idx += 1
+                    batch_items.append(evo)
+
+                services_b = registry.get_services("wire.cdr_payload_bounds.fuzz_v1")
+                batch_domain = ((int(domain_id) + global_idx) % 100) + 100
+                batch_res = services_b.carrier.apply_batch_turbo(
+                    batch_items,
+                    rmw=batch_rmw,
+                    msg_type=batch_msg,
+                    domain_id=batch_domain,
+                    ros_setup=ros_setup,
+                    idl_overlay_setup=idl_overlay_setup,
+                    malloc_perturb=malloc_perturb,
+                )
+                turbo_batches_executed += 1
+                suspicious_item: dict[str, Any] | None = None
+                for st in batch_res.get("steps") or []:
+                    sidx = int(st["step_index"])
+                    b_item = batch_items[sidx]
+                    turbo_steps_executed += 1
+                    if st.get("suspicious"):
+                        suspicious_item = {**b_item, "case_index": global_idx}
+                        break
+                    # Record lightweight turbo clean-pass entry
+                    executed_capabilities.update(b_item.get("capabilities") or [])
+                    depth2_executed_now += 1
+                    executed_results.append({
+                        "case_index": global_idx,
+                        "depth": 2,
+                        "turbo_batched": True,
+                        "target_id": b_item["target_id"],
+                        "operator_id": b_item["operator_id"],
+                        "operator_chain": b_item["operator_chain"],
+                        "family": b_item["family"],
+                        "rmw": batch_rmw,
+                        "mode": "persistent_turbo",
+                        "reliability": "reliable",
+                        "domain_id": batch_domain,
+                        "facts": {
+                            "injection_performed": bool(batch_res.get("template_captured")),
+                            "msg_type": batch_msg,
+                            "rss_delta_kb": st.get("rss_delta_kb"),
+                            "health_probe_passed": bool(st.get("health_ok")),
+                            "injected_delivery_count": int(st.get("injected_delivery_count", 0)),
+                        },
+                        "verdict": {
+                            "verdict": "pass",
+                            "candidate_eligible": False,
+                            "rule_id": None,
+                            "reason": "Turbo batch step cleanly rejected and health probe passed.",
+                        },
+                    })
+                    global_idx += 1
+
+                if suspicious_item is None:
+                    _save_checkpoint("running")
+                    _atomic_json(out / "candidate_ledger.json", ledger.to_dict())
+                    continue
+                # Isolate the exact suspicious step in single-shot mode below to emit a standalone capsule!
+                turbo_isolated_confirmations += 1
+                item = suspicious_item
+            else:
+                item = _next_item(global_idx)
+                if item is None:
+                    stop_reason = "plan_exhausted"
+                    break
 
             target_id = item["target_id"]
             target = registry.get_target(target_id)
@@ -492,6 +598,10 @@ def run_s5_cycle(
             "executed": sum(1 for r in executed_results if r["facts"].get("injection_performed")),
             "depth1_executed": depth1_completed_now,
             "depth2_executed": depth2_executed_now,
+            "turbo_batches_executed": turbo_batches_executed,
+            "turbo_steps_executed": turbo_steps_executed,
+            "turbo_isolated_confirmations": turbo_isolated_confirmations,
+            "effective_cases_per_min": round((len(executed_results) / elapsed) * 60.0, 2) if elapsed > 0 else 0.0,
         },
         "formal_root_cause_count": ledger.formal_root_cause_count,
         "differential_count": len(differentials),

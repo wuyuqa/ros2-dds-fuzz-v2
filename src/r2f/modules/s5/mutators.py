@@ -675,7 +675,9 @@ def _materialize_composed_spec(
     if transform == "tamper_u32" and len(payload) >= 4:
         offset_mode = str(l3.get("offset_mode", "first_u32"))
         val = int(l3.get("u32_value", 0x7FFFFFFF)) & 0xFFFFFFFF
-        if offset_mode == "mid_u32" and len(payload) >= 12:
+        if offset_mode == "exact" and l3.get("byte_offset") is not None:
+            off = min(max(0, int(l3["byte_offset"])), len(payload) - 4)
+        elif offset_mode == "mid_u32" and len(payload) >= 12:
             off = (len(payload) // 8) * 4
         elif offset_mode == "tail_u32" and len(payload) >= 8:
             off = ((len(payload) - 4) // 4) * 4
@@ -803,21 +805,23 @@ def generate_evolved_case(
     evolution_index: int,
     rmws: list[str],
     seed: int = 0,
+    msg_type_override: str | None = None,
+    rmw_override: str | None = None,
 ) -> dict[str, Any]:
-    """Deterministically synthesize a Depth-2+ 3-layer composed S5 fuzz case."""
+    """Deterministically synthesize a Depth-2+ 3-layer composed S5 fuzz case (non-overlapping SN)."""
     complex_msgs = (
-        "NodeEntitiesInfo",
-        "FieldType",
-        "SolidPrimitive",
-        "ParameterDescriptor",
         "ParameterEvent",
         "DiagnosticArray",
+        "ParameterDescriptor",
+        "SolidPrimitive",
+        "NodeEntitiesInfo",
+        "FieldType",
         "UInt8MultiArray",
         "String",
     )
-    msg_type = rng.choice(complex_msgs)
-    rmw = rmws[evolution_index % len(rmws)]
-    reliability = rng.choice(["reliable", "reliable", "best_effort"])
+    msg_type = msg_type_override if msg_type_override is not None else rng.choice(complex_msgs)
+    rmw = rmw_override if rmw_override is not None else rmws[evolution_index % len(rmws)]
+    reliability = "best_effort" if msg_type_override is not None else rng.choice(["reliable", "reliable", "best_effort"])
 
     submsg_mode = rng.choice([
         "data",
@@ -863,8 +867,10 @@ def generate_evolved_case(
     if encap_choice is not None:
         l3["encap_hex"] = encap_choice
     if transform == "tamper_u32":
-        l3["offset_mode"] = rng.choice(["first_u32", "mid_u32", "tail_u32"])
-        l3["u32_value"] = rng.choice([0, 257, 300, 0x20000001, 0x7FFFFFFF, 0xFFFFFFFF])
+        l3["offset_mode"] = rng.choice(["first_u32", "mid_u32", "tail_u32", "exact"])
+        if l3["offset_mode"] == "exact":
+            l3["byte_offset"] = rng.choice([0, 4, 8, 12, 16, 20, 24, 32, 48])
+        l3["u32_value"] = rng.choice([0, 257, 300, 0x10000, 0x20000001, 0x7FFFFFFF, 0xFFFFFFFF])
     elif transform == "truncate":
         l3["keep_bytes"] = rng.choice([2, 6, 12, 24])
     elif transform == "prepend_dheader":
@@ -1320,18 +1326,20 @@ def materialize_wire_packets(
 
     if op == "b5.frag_pool_exhaustion_burst":
         burst_n = int(mutation_spec.get("burst_count", 80))
+        # Non-overlapping base SN (+25) avoids colliding with publisher's HEALTH probes (seq=2..6)
+        burst_base = template.writer_seq_num + max(25, int(mutation_spec.get("seq_offset", 25)))
         frag0 = ENCAP_CDR_LE + b"\x00\x00" + struct.pack("<I", 1048560) + (b"P" * 24)
         pkts = build_rtps_data_frag_packets(
             template,
-            seq_num=seq,
+            seq_num=burst_base,
             fragments=[frag0] * burst_n,
-            seq_nums=[seq + i for i in range(burst_n)],
+            seq_nums=[burst_base + i for i in range(burst_n)],
             sample_size=1048576,  # 1 MiB declared per incomplete sequence
             fragment_size=1024,
             starting_nums=[1] * burst_n,
         )
         return [
-            {"bytes": pkt, "submessage_kind": "DATA_FRAG", "seq_num": seq + i, "delay_ms": 2.0}
+            {"bytes": pkt, "submessage_kind": "DATA_FRAG", "seq_num": burst_base + i, "delay_ms": 2.0}
             for i, pkt in enumerate(pkts)
         ]
 

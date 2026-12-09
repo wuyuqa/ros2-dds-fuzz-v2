@@ -12,6 +12,12 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from r2f.campaign.replay import audit_replay, replay_cell
 from r2f.campaign.runner import RUNTIME_BOUNDARIES
+from r2f.modules.s3.runner import (
+    audit_s3_replay,
+    is_s3_capsule,
+    is_s3_replay_report,
+    replay_s3_capsule,
+)
 from r2f.modules.s5.runner import (
     audit_s5_replay,
     is_s5_capsule,
@@ -38,7 +44,9 @@ def main(argv=None):
         if (args.capsule is not None or args.output is not None or args.domain is not None
                 or args.runtime_boundary is not None or args.episode_checkpoint is not None):
             parser.error('--verify cannot be combined with execution arguments')
-        if is_s5_replay_report(args.verify):
+        if is_s3_replay_report(args.verify):
+            result = audit_s3_replay(args.verify)
+        elif is_s5_replay_report(args.verify):
             result = audit_s5_replay(args.verify)
         else:
             result = audit_replay(args.verify)
@@ -47,7 +55,9 @@ def main(argv=None):
         if args.capsule is None or args.output is None or args.domain is None:
             parser.error('execution requires capsule, --output and --domain')
         try:
-            if is_s5_capsule(args.capsule):
+            if is_s3_capsule(args.capsule):
+                result = replay_s3_capsule(args.capsule, output_dir=args.output, domain_id=args.domain)
+            elif is_s5_capsule(args.capsule):
                 result = replay_s5_capsule(args.capsule, output_dir=args.output, domain_id=args.domain)
             else:
                 result = replay_cell(args.capsule, output_dir=args.output, domain_id=args.domain,

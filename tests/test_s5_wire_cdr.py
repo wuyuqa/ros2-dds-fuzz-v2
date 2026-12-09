@@ -120,7 +120,7 @@ def test_all_s5_families_operators_and_depth2_evolution_materialize():
         pkts = materialize_wire_packets(tpl, {"operator_id": op_id})
         assert len(pkts) >= 1
         assert pkts[0]["bytes"].startswith(b"RTPS")
-        assert pkts[0]["seq_num"] == 11
+        assert pkts[0]["seq_num"] >= 11
 
     # Depth-2+ 3-layer compositional evolution materializes cleanly across 20 deterministic seeds
     rng = random.Random(42)
@@ -475,3 +475,84 @@ def test_s1_cross_rmw_profile_plan(tmp_path: Path):
     )
     assert rep["budget"]["planned"] == 4
     assert Path(rep["taxonomy_coverage_path"]).exists()
+
+
+def test_s5_persistent_turbo_batch_isolates_suspicious_step(tmp_path: Path):
+    turbo_profile = json.loads(
+        (Path(__file__).resolve().parents[1] / "config/s5_fuzz/profiles/s5-wire-cdr-turbo.json").read_text()
+    )
+    assert is_s5_profile(turbo_profile)
+
+    class _StubTurboCarrier:
+        def __init__(self):
+            self.isolated_calls = 0
+
+        def accepts(self, scenario):
+            return scenario.target_id.startswith("wire.")
+
+        def apply_batch_turbo(self, items, *, rmw, msg_type, domain_id, **kw):
+            # Mark step 0..2 clean pass, step 3 suspicious (triggers automatic single-shot isolation!)
+            steps = []
+            for idx, it in enumerate(items[:4]):
+                steps.append({
+                    "step_index": idx,
+                    "operator_chain": it["operator_chain"],
+                    "packet_count": 1,
+                    "health_ok": idx < 3,
+                    "crashed": False,
+                    "rss_delta_kb": 0 if idx < 3 else 70000,
+                    "injected_delivery_count": 0,
+                    "suspicious": idx == 3,
+                })
+            return {"schema": "r2f.s5-turbo-batch/v1", "template_captured": True, "steps": steps}
+
+        def apply(self, scenario, prepared, *, execution):
+            self.isolated_calls += 1
+            out = Path(execution["output_dir"])
+            out.mkdir(parents=True, exist_ok=True)
+            nonce = prepared["nonce"]
+            mt = prepared["msg_type"]
+            raw = {
+                "schema": "r2f.s5-wire-raw/v2",
+                "mode": "single_shot",
+                "target_id": scenario.target_id,
+                "operator_id": prepared["operator_id"],
+                "operator_chain": prepared["operator_chain"],
+                "family": prepared["family"],
+                "capabilities": prepared["capabilities"],
+                "rmw": execution["rmw"],
+                "domain_id": execution["domain_id"],
+                "msg_type": mt,
+                "nonce": nonce,
+                "expect_invalid": True,
+                "template_captured": True,
+                "injected_packets": [{"index": 0, "submessage_kind": "DATA", "raw_sha256": "beef"}],
+                "rx_events": [
+                    {"event": "rx", "phase": "seed", "node": f"/SEED_{nonce}_0", "frame_id": f"SEED_{nonce}_0", "name": f"SEED_{nonce}_0", "node_namespace": f"/SEED_{nonce}_0", "nested_type_name": f"SEED_{nonce}_0", "type": 1, "dimensions": [1.25], "head_hex": f"SEED_{nonce}_0".encode().hex()},
+                ],
+                "proc_metrics": {"rss_delta_kb": 70000, "fd_delta": 0},
+                "subscriber_exit": {"returncode": 0, "signal_name": None, "timed_out": False},
+            }
+            rp = out / "raw.jsonl"
+            rb = (json.dumps(raw, sort_keys=True) + "\n").encode("utf-8")
+            rp.write_bytes(rb)
+            return {"raw_path": str(rp), "raw_sha256": hashlib.sha256(rb).hexdigest(), "raw": raw}
+
+    stub = _StubTurboCarrier()
+    rep = run_s5_cycle(
+        tmp_path / "turbo",
+        profile={**turbo_profile, "budget": {"max_inputs": 4}},
+        cycle_id="tb",
+        run_id="rtb",
+        execute=True,
+        domain_id=145,
+        seed=11,
+        carrier=stub,
+    )
+    assert rep["budget"]["turbo_batches_executed"] == 1
+    assert rep["budget"]["turbo_steps_executed"] == 4
+    assert rep["budget"]["turbo_isolated_confirmations"] == 1
+    assert stub.isolated_calls == 1
+    assert rep["formal_root_cause_count"] == 1
+    assert Path(rep["results"][-1]["capsule_path"]).exists()
+

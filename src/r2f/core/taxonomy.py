@@ -144,9 +144,65 @@ S1_FAMILIES: tuple[TaxonomyFamily, ...] = (
     ),
 )
 
+S3_FAMILIES: tuple[TaxonomyFamily, ...] = (
+    TaxonomyFamily(
+        family_id="S3.B1",
+        l0_group="L0_DDSI_RTPS_INTEROP",
+        l2_module="S3_RTPS_DELIVERY_TEMPORAL",
+        title="RTPS reliable ACK/retransmit, HEARTBEAT, GAP, ACKNACK & NACK_FRAG state machines",
+        historical_bug_count=7,
+        capabilities=(
+            TaxonomyCapability("S3.B1.heartbeat_bounds", "S3.B1", "HEARTBEAT firstSN>lastSN, huge/negative SN, count wraparound"),
+            TaxonomyCapability("S3.B1.heartbeat_flags_storm", "S3.B1", "HEARTBEAT F=0 forced ACKNACK storm & flag combinations"),
+            TaxonomyCapability("S3.B1.acknack_bitmap_bounds", "S3.B1", "Writer-targeted ACKNACK numBits=0/256/257/0xFFFFFFFF & truncated bitmap"),
+            TaxonomyCapability("S3.B1.acknack_retransmit_storm", "S3.B1", "Writer-targeted repeated ACKNACK retransmit amplification & state pressure"),
+            TaxonomyCapability("S3.B1.nack_frag_malformed", "S3.B1", "Writer-targeted NACK_FRAG malformed fragmentNumberState bitmap & SN bounds"),
+            TaxonomyCapability("S3.B1.gap_eviction_corrupt", "S3.B1", "Reader-targeted GAP invalid range, negative base & future-SN eviction"),
+            TaxonomyCapability("S3.B1.heartbeat_frag_mismatch", "S3.B1", "Reader-targeted HEARTBEAT_FRAG lastFragmentNum 0/0xFFFFFFFF & mismatch"),
+        ),
+    ),
+    TaxonomyFamily(
+        family_id="S3.B2",
+        l0_group="L0_DDSI_RTPS_INTEROP",
+        l2_module="S3_RTPS_DELIVERY_TEMPORAL",
+        title="Sample visibility, duplicates, reordering & TRANSIENT_LOCAL late joiner",
+        historical_bug_count=1,
+        capabilities=(
+            TaxonomyCapability("S3.B2.late_joiner_transient_local", "S3.B2", "TRANSIENT_LOCAL late-joiner history visibility under control perturbation"),
+            TaxonomyCapability("S3.B2.dup_reorder_visibility", "S3.B2", "Duplicate/out-of-order & spoofed INFO_TS sample visibility"),
+        ),
+    ),
+    TaxonomyFamily(
+        family_id="S3.B3",
+        l0_group="L0_DDSI_RTPS_INTEROP",
+        l2_module="S3_RTPS_DELIVERY_TEMPORAL",
+        title="Liveliness, Deadline & Lifespan timers and QoS event callbacks",
+        historical_bug_count=5,
+        capabilities=(
+            TaxonomyCapability("S3.B3.deadline_qos_callback", "S3.B3", "Requested/offered deadline missed callbacks under tight bounds"),
+            TaxonomyCapability("S3.B3.liveliness_lease_callback", "S3.B3", "AUTOMATIC & MANUAL_BY_TOPIC liveliness lease expiry & callbacks"),
+            TaxonomyCapability("S3.B3.heartbeat_liveliness_spoof", "S3.B3", "HEARTBEAT(L=1) spoofed liveliness assertion timing perturbation"),
+            TaxonomyCapability("S3.B3.lifespan_expiry_info_ts", "S3.B3", "Lifespan expiry with extreme past/future/invalid INFO_TS timestamps"),
+        ),
+    ),
+    TaxonomyFamily(
+        family_id="S3.B4",
+        l0_group="L0_DDSI_RTPS_INTEROP",
+        l2_module="S3_RTPS_DELIVERY_TEMPORAL",
+        title="Runtime history, cache eviction, backpressure & fragmented sample history",
+        historical_bug_count=7,
+        capabilities=(
+            TaxonomyCapability("S3.B4.keep_last_depth1_eviction", "S3.B4", "KEEP_LAST(depth=1) rapid overwrite with GAP/DATA_FRAG eviction"),
+            TaxonomyCapability("S3.B4.keep_all_backpressure", "S3.B4", "KEEP_ALL RELIABLE history saturation & writer/reader backpressure"),
+            TaxonomyCapability("S3.B4.frag_gap_history_consistency", "S3.B4", "Incomplete DATA_FRAG followed by GAP + HEARTBEAT firstSN advance"),
+        ),
+    ),
+)
+
 TAXONOMY_BY_MODULE: dict[str, tuple[TaxonomyFamily, ...]] = {
     "s5": S5_FAMILIES,
     "s1": S1_FAMILIES,
+    "s3": S3_FAMILIES,
 }
 
 

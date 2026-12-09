@@ -1,0 +1,22 @@
+{
+  "schema_version": "r2f.s3-fuzz-profile/v1",
+  "profile_id": "s3-rtps-delivery-long-v1",
+  "description": "Bidirectional blackbox S3_RTPS_DELIVERY_TEMPORAL long-fuzz profile covering DDS_three S3.B1-S3.B4 (100% of 16 capabilities) across Fast DDS and Cyclone DDS, seamlessly transitioning from Depth-1 BFS into Depth-2+ control-sequence evolution with auto-control false-positive elimination.",
+  "rmws": [
+    "rmw_fastrtps_cpp",
+    "rmw_cyclonedds_cpp"
+  ],
+  "continuous_evolution": true,
+  "artifact_diet": true,
+  "auto_control_check": true,
+  "checkpoint_every": 5,
+  "budget": {
+    "max_inputs": 220,
+    "max_seconds": 600
+  },
+  "runtime": {
+    "sub_duration_sec": 3.5,
+    "ros_setup": "/opt/ros/jazzy/setup.bash",
+    "malloc_perturb": "42"
+  }
+}
