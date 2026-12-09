@@ -1,0 +1,24 @@
+{
+  "schema_version": "r2f.s5-fuzz-profile/v1",
+  "profile_id": "s5-wire-cdr-long-v1",
+  "description": "Continuous blackbox S5_WIRE_CDR_PAYLOAD long-fuzz profile: Depth-1 full taxonomy BFS (>=92% zero-compile coverage across S5.B1-S5.B5, 10 built-in Jazzy message types, cross-RMW round-trip & frag-pool burst) seamlessly transitioning into Depth-2+ 3-layer compositional evolution.",
+  "rmws": [
+    "rmw_fastrtps_cpp",
+    "rmw_cyclonedds_cpp"
+  ],
+  "reliabilities": [
+    "reliable"
+  ],
+  "continuous_evolution": true,
+  "artifact_diet": true,
+  "checkpoint_every": 5,
+  "budget": {
+    "max_inputs": 240,
+    "max_seconds": 600
+  },
+  "runtime": {
+    "sub_duration_sec": 3.4,
+    "ros_setup": "/opt/ros/jazzy/setup.bash",
+    "malloc_perturb": "42"
+  }
+}

@@ -29,6 +29,11 @@ from r2f.campaign.runner import (RUNTIME_BOUNDARIES, run_exploratory_cycle,
                                  runtime_for_boundary)
 from r2f.campaign.scheduler import ExploratoryScheduler
 from r2f.campaign.sut_support import policy_from as candidate_policy
+from r2f.core.taxonomy import compute_taxonomy_coverage, infer_s1_capabilities
+from r2f.modules.s1.cross_rmw_discovery import (
+    is_s1_cross_rmw_profile,
+    run_s1_cross_rmw_cycle,
+)
 from r2f.modules.s5.runner import is_s5_profile, run_s5_cycle
 
 
@@ -86,8 +91,10 @@ def main(argv=None):
                         help="checkpoint.json to continue from before the first new cycle")
     parser.add_argument("--allow-dirty-source", action="store_true",
                         help="exploratory opt-in: allow dirty working tree while still checking behavior_tree_sha256 stability")
+    parser.add_argument("--explore-light", action="store_true",
+                        help="exploratory shortcut: relax dirty-tree block on exploratory profiles while preserving behavior_tree_sha256 check")
     args = parser.parse_args(argv)
-    if args.allow_dirty_source:
+    if args.allow_dirty_source or args.explore_light:
         os.environ["R2F_EXPLORATORY_ALLOW_DIRTY"] = "1"
 
     if args.max_cycles < 1:
@@ -99,7 +106,48 @@ def main(argv=None):
         parser.error("--max-wall-seconds must be finite and positive")
 
     profile = json.loads(args.exploratory_profile.read_text())
+    if profile.get("allow_dirty_explore") or (
+        profile.get("campaign_kind") == "exploratory"
+        and (args.explore_light or str(profile.get("profile_id", "")).endswith("-explore"))
+    ):
+        os.environ["R2F_EXPLORATORY_ALLOW_DIRTY"] = "1"
     source = source_manifest(Path(__file__).resolve().parents[1])
+
+    if is_s1_cross_rmw_profile(profile):
+        root = args.output_root.resolve()
+        if root.exists() and any(root.iterdir()):
+            parser.error("output root must be new or empty: " + str(root))
+        root.mkdir(parents=True, exist_ok=True)
+        campaign_id = "fuzz-" + uuid.uuid4().hex
+        out = root / "cycle-0000"
+        result = run_s1_cross_rmw_cycle(
+            out,
+            profile=profile,
+            cycle_id=args.cycle_id,
+            run_id=f"{campaign_id}.0000",
+            execute=args.execute,
+            domain_id=args.domain_id,
+            source_manifest=source,
+        )
+        summary = {
+            "schema": "r2f.fuzz-campaign-driver/v1",
+            "module_id": "s1",
+            "output_root": str(root),
+            "campaign_id": campaign_id,
+            "profile_id": profile.get("profile_id"),
+            "cycle_id": args.cycle_id,
+            "execute": bool(args.execute),
+            "status": "stopped",
+            "stop_reason": result.get("stop_reason"),
+            "total_selected": result["budget"]["selected"],
+            "cycles": [result],
+            "taxonomy_coverage_path": result.get("taxonomy_coverage_path"),
+            "candidate_ledger_path": result.get("candidate_ledger_path"),
+        }
+        _atomic_json(root / "campaign-journal.json", summary)
+        print(json.dumps({key: summary[key] for key in
+                          ("stop_reason", "total_selected", "output_root")}, indent=2))
+        return 0
 
     if is_s5_profile(profile):
         root = args.output_root.resolve()
@@ -120,6 +168,7 @@ def main(argv=None):
             max_seconds=args.max_wall_seconds,
             stop_on_candidate=bool(args.stop_on_candidate),
             stop_on_anomaly=bool(args.stop_on_anomaly),
+            resume_from=args.resume_from,
             source_manifest=source,
         )
         cycle = {
@@ -130,8 +179,10 @@ def main(argv=None):
             "module_id": "s5",
             "stop_reason": result.get("stop_reason"),
             "candidate_stop": result.get("candidate_stop"),
+            "formal_root_cause_count": result.get("formal_root_cause_count", 0),
             "candidate_count": result.get("candidate_count", 0),
             "differential_count": result.get("differential_count", 0),
+            "taxonomy_coverage": result.get("taxonomy_coverage"),
             "abort": None,
             "selected": result["budget"]["selected"],
             "actual": result["budget"]["actual"],
@@ -149,13 +200,17 @@ def main(argv=None):
             "status": "stopped",
             "stop_reason": result.get("stop_reason"),
             "total_selected": result["budget"]["selected"],
+            "formal_root_cause_count": result.get("formal_root_cause_count", 0),
+            "taxonomy_coverage": result.get("taxonomy_coverage"),
+            "taxonomy_coverage_path": result.get("taxonomy_coverage_path"),
+            "checkpoint_path": result.get("checkpoint_path"),
             "cycles": [cycle],
             "final_cycle": cycle,
             "candidate_ledger_path": result.get("candidate_ledger_path"),
         }
         _atomic_json(root / "campaign-journal.json", summary)
         print(json.dumps({key: summary[key] for key in
-                          ("stop_reason", "total_selected", "cycles", "output_root")}, indent=2))
+                          ("stop_reason", "total_selected", "formal_root_cause_count", "taxonomy_coverage", "cycles", "output_root")}, indent=2))
         if not args.execute:
             return 0
         return 0 if result.get("candidate_count", 0) > 0 else 1
@@ -336,6 +391,22 @@ def main(argv=None):
             print(f"could not persist interruption/error journal: {journal_error}", file=sys.stderr)
         if not source_changed:
             raise
+
+    # Emit S1 taxonomy coverage ledger alongside the campaign journal.
+    s1_profile_cov = compute_taxonomy_coverage(
+        "s1",
+        infer_s1_capabilities(profile),
+        scope="executed_profile" if args.execute else "planned_profile",
+    )
+    s1_catalog_cov = compute_taxonomy_coverage(
+        "s1",
+        infer_s1_capabilities(include_registered_catalog=True),
+        scope="registered_catalog",
+    )
+    _atomic_json(
+        root / "taxonomy_coverage.json",
+        {"profile": s1_profile_cov, "registered_catalog": s1_catalog_cov},
+    )
 
     summary = persist_journal("aborted" if str(stop_reason).startswith("aborted:") else "stopped")
     print(json.dumps({key: summary[key] for key in

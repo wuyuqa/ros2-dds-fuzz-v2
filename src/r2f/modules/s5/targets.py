@@ -11,15 +11,25 @@ WIRE_CDR_INTEROP_TARGET = "wire.cdr_layout_interop.fuzz_v1"
 S5_EXECUTION_ORDER = (WIRE_CDR_BOUNDS_TARGET, WIRE_CDR_INTEROP_TARGET)
 S5_SUPPORTED_RMWS = ["rmw_fastrtps_cpp", "rmw_cyclonedds_cpp"]
 
+S5_RULE_CONTRACT = {
+    "wire.subscriber_signal_crash": "Subscriber terminated with fatal signal (SIGSEGV/SIGABRT/SIGBUS/OOM).",
+    "wire.post_mutation_dos": "Subscriber failed to deliver post-mutation healthy probes or hung/timed out (DoS).",
+    "wire.uninitialized_or_corrupt_data": "Subscriber delivered bounded-constraint violation, premature incomplete reassembly, or uninitialized/corrupted data.",
+    "wire.resource_exhaustion_spike": "Subscriber exhibited excessive memory (VmRSS) or FD spike under wire/fragment burst.",
+    "wire.cross_rmw_roundtrip_mismatch": "Valid wire payload failed or distorted during Fast DDS <-> Cyclone DDS positive round-trip.",
+    "wire.malformed_payload_accepted": "Invalid/corrupted CDR wire payload silently accepted and delivered to ROS callback.",
+    "wire.cross_rmw_differential": "Divergent acceptance/rejection or safety outcome across Fast DDS vs Cyclone DDS.",
+}
+
 
 def s5_targets() -> dict[str, SemanticTarget]:
     """Return canonical SemanticTarget definitions for S5 wire CDR fuzzing."""
     bounds = SemanticTarget(
         target_id=WIRE_CDR_BOUNDS_TARGET,
         intent_and_scope=(
-            "Blackbox RTPS DATA/DATA_FRAG wire CDR size, bounds, primitive normalization, "
-            "key-flag, and fragmentation robustness across public ROS 2 subscriptions "
-            "(DDS_three S5.B2, S5.B3, S5.B4, S5.B5)."
+            "Blackbox RTPS DATA/DATA_FRAG wire CDR size, bounded string/sequence constraints, "
+            "nested containers, primitive normalization, key/inline-QoS flags, and fragmentation "
+            "state-machine robustness across public ROS 2 subscriptions (DDS_three S5.B2-S5.B5)."
         ),
         target_revision=0,
         state_preconditions=[
@@ -43,28 +53,19 @@ def s5_targets() -> dict[str, SemanticTarget]:
             )
         ],
         observation_contract={
-            "raw_schema": "r2f.s5-wire-raw/v1",
-            "signals": ["subscriber_exit", "rx_events", "health_probe", "injected_packets"],
+            "raw_schema": "r2f.s5-wire-raw/v2",
+            "signals": ["subscriber_exit", "rx_events", "health_probe", "injected_packets", "proc_metrics"],
         },
         expected_effect_set={
             "safe_outcomes": ["rejected_cleanly_health_ok", "valid_accepted_health_ok"],
-            "anomaly_rules": [
-                "wire.subscriber_signal_crash",
-                "wire.post_mutation_dos",
-                "wire.malformed_payload_accepted",
-                "wire.cross_rmw_differential",
-            ],
+            "anomaly_rules": list(S5_RULE_CONTRACT.keys()),
         },
-        rule_contract={
-            "wire.subscriber_signal_crash": "Subscriber terminated with fatal signal (SIGSEGV/SIGABRT/SIGBUS/etc.).",
-            "wire.post_mutation_dos": "Subscriber failed to deliver post-mutation healthy probes (DoS/hang).",
-            "wire.malformed_payload_accepted": "Invalid/corrupted CDR wire payload accepted and delivered to callback.",
-            "wire.cross_rmw_differential": "Divergent acceptance/rejection or safety outcome across Fast DDS vs Cyclone DDS.",
-        },
+        rule_contract=dict(S5_RULE_CONTRACT),
         evidence_policy={
             "persist_raw_packets_hex": True,
             "persist_sha256": True,
             "fresh_domain_replay_supported": True,
+            "artifact_diet_on_pass": True,
         },
         rmw_applicability=list(S5_SUPPORTED_RMWS),
         control_contract={"post_mutation_health_probes": 5},
@@ -73,8 +74,8 @@ def s5_targets() -> dict[str, SemanticTarget]:
     interop = SemanticTarget(
         target_id=WIRE_CDR_INTEROP_TARGET,
         intent_and_scope=(
-            "Blackbox RTPS DATA CDR/XCDR encapsulation, endianness, alignment padding, "
-            "and cross-RMW layout interoperability (DDS_three S5.B1)."
+            "Blackbox RTPS DATA CDR/XCDR1/XCDR2 encapsulation, endianness, DHEADER/EMHEADER, "
+            "alignment padding, and Fast DDS <-> Cyclone DDS positive layout interoperability (DDS_three S5.B1)."
         ),
         target_revision=0,
         state_preconditions=[
@@ -98,28 +99,19 @@ def s5_targets() -> dict[str, SemanticTarget]:
             )
         ],
         observation_contract={
-            "raw_schema": "r2f.s5-wire-raw/v1",
-            "signals": ["subscriber_exit", "rx_events", "health_probe", "injected_packets"],
+            "raw_schema": "r2f.s5-wire-raw/v2",
+            "signals": ["subscriber_exit", "rx_events", "health_probe", "injected_packets", "proc_metrics"],
         },
         expected_effect_set={
             "safe_outcomes": ["rejected_cleanly_health_ok", "valid_accepted_health_ok"],
-            "anomaly_rules": [
-                "wire.subscriber_signal_crash",
-                "wire.post_mutation_dos",
-                "wire.malformed_payload_accepted",
-                "wire.cross_rmw_differential",
-            ],
+            "anomaly_rules": list(S5_RULE_CONTRACT.keys()),
         },
-        rule_contract={
-            "wire.subscriber_signal_crash": "Subscriber terminated with fatal signal (SIGSEGV/SIGABRT/SIGBUS/etc.).",
-            "wire.post_mutation_dos": "Subscriber failed to deliver post-mutation healthy probes (DoS/hang).",
-            "wire.malformed_payload_accepted": "Invalid/corrupted CDR wire payload accepted and delivered to callback.",
-            "wire.cross_rmw_differential": "Divergent acceptance/rejection or safety outcome across Fast DDS vs Cyclone DDS.",
-        },
+        rule_contract=dict(S5_RULE_CONTRACT),
         evidence_policy={
             "persist_raw_packets_hex": True,
             "persist_sha256": True,
             "fresh_domain_replay_supported": True,
+            "artifact_diet_on_pass": True,
         },
         rmw_applicability=list(S5_SUPPORTED_RMWS),
         control_contract={"post_mutation_health_probes": 5},

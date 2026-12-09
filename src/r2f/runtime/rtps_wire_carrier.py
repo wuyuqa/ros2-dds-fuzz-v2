@@ -3,9 +3,10 @@
 Strictly scoped to local sandboxed QA: spawns local ROS 2 rclpy publisher and
 subscriber processes inside an isolated ``unshare -Urn`` network namespace
 (loopback ``127.0.0.1`` only), captures an authentic RTPS ``DATA`` template
-over ``lo``, injects mutated ``DATA`` or ``DATA_FRAG`` UDP datagrams, records
-subscriber callbacks/crashes, and sends post-mutation healthy probes to detect
-DoS/hang conditions.
+over ``lo``, injects mutated ``DATA`` or ``DATA_FRAG`` UDP datagrams (or runs
+positive cross-RMW round-trip / stateful persistent-subscriber burst sessions),
+samples ``/proc/<pid>`` RSS/FD/thread side-channels, and verifies post-mutation
+health probes to detect crashes, DoS/hangs, corruption, and interop violations.
 """
 
 from __future__ import annotations
@@ -19,11 +20,10 @@ import struct
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Mapping
 
 RTPS_MAGIC = b"RTPS"
 SUBMSG_PAD = 0x01
@@ -32,11 +32,17 @@ SUBMSG_INFO_DST = 0x0E
 SUBMSG_DATA = 0x15
 SUBMSG_DATA_FRAG = 0x16
 
-# RTPS DATA flags
+# RTPS DATA / DATA_FRAG flags
 FLAG_ENDIAN_LE = 0x01
 FLAG_INLINE_QOS = 0x02
 FLAG_DATA_PRESENT = 0x04
 FLAG_KEY_PRESENT = 0x08
+FLAG_FRAG_KEY_PRESENT = 0x04  # In DATA_FRAG, bit 2 (0x04) is KeyFlag
+
+# RTPS Inline QoS Parameter IDs
+PID_SENTINEL = 0x0001
+PID_KEY_HASH = 0x0070
+PID_STATUS_INFO = 0x0071
 
 # Standard CDR encapsulation kinds (big-endian 2-byte identifiers)
 ENCAP_CDR_BE = b"\x00\x00"
@@ -50,7 +56,20 @@ ENCAP_D_CDR2_LE = b"\x00\x09"
 ENCAP_PL_CDR2_BE = b"\x00\x0A"
 ENCAP_PL_CDR2_LE = b"\x00\x0B"
 
-SUPPORTED_MSG_TYPES = ("String", "Bool", "Float64", "UInt8MultiArray")
+BUILTIN_MSG_TYPES = (
+    "String",
+    "Bool",
+    "Float64",
+    "UInt8MultiArray",
+    "NodeEntitiesInfo",
+    "FieldType",
+    "SolidPrimitive",
+    "ParameterDescriptor",
+    "ParameterEvent",
+    "DiagnosticArray",
+)
+OPTIONAL_CLIENT_IDL_MSG_TYPES = ("KeyedWString",)
+SUPPORTED_MSG_TYPES = BUILTIN_MSG_TYPES + OPTIONAL_CLIENT_IDL_MSG_TYPES
 
 _FASTDDS_UDPV4_XML = """<?xml version="1.0" encoding="UTF-8" ?>
 <profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
@@ -89,6 +108,40 @@ def _signal_name(returncode: int | None) -> str | None:
         return signal.Signals(sig).name
     except ValueError:
         return f"SIG{sig}"
+
+
+def has_client_idl_overlay(overlay_setup: str | Path | None = None) -> bool:
+    """Return True if optional client-only r2f_s5_msgs overlay is built and present."""
+    if overlay_setup:
+        return Path(overlay_setup).is_file()
+    env_setup = os.environ.get("R2F_S5_IDL_OVERLAY_SETUP")
+    if env_setup and Path(env_setup).is_file():
+        return True
+    default_setup = (
+        Path(__file__).resolve().parents[3]
+        / "config/s5_fuzz/idl_pkg/install/setup.bash"
+    )
+    return default_setup.is_file()
+
+
+def build_inline_qos(
+    params: list[tuple[int, bytes]],
+    *,
+    endian: str = "<",
+    include_sentinel: bool = True,
+    declared_len_override: int | None = None,
+) -> bytes:
+    """Encode an RTPS inline QoS ParameterList."""
+    chunks: list[bytes] = []
+    for pid, val in params:
+        padded = val
+        if len(padded) % 4:
+            padded += b"\x00" * (4 - (len(padded) % 4))
+        plen = len(padded) if declared_len_override is None else (declared_len_override & 0xFFFF)
+        chunks.append(struct.pack(endian + "HH", pid & 0xFFFF, plen) + padded)
+    if include_sentinel:
+        chunks.append(struct.pack(endian + "HH", PID_SENTINEL, 0))
+    return b"".join(chunks)
 
 
 @dataclass(frozen=True)
@@ -170,7 +223,7 @@ def parse_rtps_data_packet(
                         while cursor + 4 <= len(body):
                             pid, plen = struct.unpack(endian + "HH", body[cursor : cursor + 4])
                             cursor += 4
-                            if pid == 0x0001:  # PID_SENTINEL
+                            if pid == PID_SENTINEL:
                                 break
                             cursor += plen
                         inline_qos = body[iq_start:cursor]
@@ -268,6 +321,11 @@ def build_rtps_data_frag_packets(
     starting_nums: list[int] | None = None,
     fragments_in_submessage: list[int] | None = None,
     data_frag_flags: int | None = None,
+    sample_sizes: list[int] | None = None,
+    fragment_sizes: list[int] | None = None,
+    seq_nums: list[int] | None = None,
+    inline_qos: bytes | None = None,
+    octets_to_inline_qos: int | None = None,
     pad_to_4: bool = True,
     keep_prefix_submessages: bool = True,
 ) -> list[bytes]:
@@ -275,25 +333,29 @@ def build_rtps_data_frag_packets(
     flags = FLAG_ENDIAN_LE if data_frag_flags is None else (data_frag_flags & 0xFF)
     endian = "<" if (flags & FLAG_ENDIAN_LE) else ">"
     prefix = template.prefix_submessages if keep_prefix_submessages else b""
+    iqos = b"" if inline_qos is None else inline_qos
+    oct_iqos = 28 if octets_to_inline_qos is None else (octets_to_inline_qos & 0xFFFF)
     packets: list[bytes] = []
 
     for idx, frag_bytes in enumerate(fragments):
+        sn = seq_num if seq_nums is None else seq_nums[idx]
         frag_start = (idx + 1) if starting_nums is None else starting_nums[idx]
         frags_in_sm = 1 if fragments_in_submessage is None else fragments_in_submessage[idx]
-        # Standard DATA_FRAG octetsToInlineQos is 28 bytes:
-        # readerId(4) + writerId(4) + writerSN(8) + fragStart(4) + fragsInSubmsg(2) + fragSize(2) + sampleSize(4)
+        f_size = fragment_size if fragment_sizes is None else fragment_sizes[idx]
+        s_size = sample_size if sample_sizes is None else sample_sizes[idx]
         body = (
-            struct.pack(endian + "HH", 0, 28)
+            struct.pack(endian + "HH", 0, oct_iqos)
             + template.reader_entity_id
             + template.writer_entity_id
-            + _pack_seq_num(seq_num, endian)
+            + _pack_seq_num(sn, endian)
             + struct.pack(
                 endian + "IHHI",
                 frag_start & 0xFFFFFFFF,
                 frags_in_sm & 0xFFFF,
-                fragment_size & 0xFFFF,
-                sample_size & 0xFFFFFFFF,
+                f_size & 0xFFFF,
+                s_size & 0xFFFFFFFF,
             )
+            + iqos
             + frag_bytes
         )
         if pad_to_4 and (len(body) % 4):
@@ -311,33 +373,192 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from std_msgs.msg import Bool, Float64, String, UInt8MultiArray
+from rmw_dds_common.msg import NodeEntitiesInfo
+from type_description_interfaces.msg import FieldType
+from shape_msgs.msg import SolidPrimitive
+from rcl_interfaces.msg import ParameterDescriptor, ParameterEvent
+from diagnostic_msgs.msg import DiagnosticArray
 
 MSG_MAP = {
     "String": String,
     "Bool": Bool,
     "Float64": Float64,
     "UInt8MultiArray": UInt8MultiArray,
+    "NodeEntitiesInfo": NodeEntitiesInfo,
+    "FieldType": FieldType,
+    "SolidPrimitive": SolidPrimitive,
+    "ParameterDescriptor": ParameterDescriptor,
+    "ParameterEvent": ParameterEvent,
+    "DiagnosticArray": DiagnosticArray,
 }
+try:
+    from r2f_s5_msgs.msg import KeyedWString
+    MSG_MAP["KeyedWString"] = KeyedWString
+except Exception:
+    pass
+
+def _safe_float(val):
+    val = float(val)
+    if math.isnan(val):
+        return "NaN"
+    if math.isinf(val):
+        return "Inf" if val > 0 else "-Inf"
+    return val
 
 def encode_msg(msg_type, msg):
     if msg_type == "String":
         val = msg.data
-        return {"value": val, "length": len(val), "has_nul": ("\x00" in val), "repr": repr(val[:256])}
+        return {
+            "value": val,
+            "length": len(val),
+            "has_nul": ("\x00" in val),
+            "bound_violated": False,
+            "repr": repr(val[:256]),
+        }
     if msg_type == "Bool":
         raw = msg.data
-        return {"value": bool(raw), "raw_int": int(raw), "repr": repr(raw)}
+        return {"value": bool(raw), "raw_int": int(raw), "bound_violated": False, "repr": repr(raw)}
     if msg_type == "Float64":
         val = float(msg.data)
         return {
             "value": None if (math.isnan(val) or math.isinf(val)) else val,
             "is_nan": math.isnan(val),
             "is_inf": math.isinf(val),
+            "bound_violated": False,
             "repr": repr(val),
         }
     if msg_type == "UInt8MultiArray":
         data = list(msg.data)
-        return {"length": len(data), "head_hex": bytes(data[:32]).hex(), "repr": f"bytes[{len(data)}]"}
-    return {"repr": repr(msg)}
+        return {
+            "length": len(data),
+            "head_hex": bytes(data[:32]).hex(),
+            "bound_violated": False,
+            "repr": f"bytes[{len(data)}]",
+        }
+    if msg_type == "NodeEntitiesInfo":
+        ns = msg.node_namespace
+        nm = msg.node_name
+        violated = (len(ns) > 256) or (len(nm) > 256)
+        return {
+            "node_namespace": ns[:300],
+            "node_namespace_len": len(ns),
+            "node_name": nm[:300],
+            "node_name_len": len(nm),
+            "reader_gid_count": len(msg.reader_gid_seq),
+            "writer_gid_count": len(msg.writer_gid_seq),
+            "has_nul": ("\x00" in ns) or ("\x00" in nm),
+            "bound_violated": violated,
+            "bound_detail": (f"ns_len={len(ns)}>256 or name_len={len(nm)}>256" if violated else None),
+            "repr": f"NodeEntitiesInfo(ns={ns[:64]!r}({len(ns)}), name={nm[:64]!r}({len(nm)}), r={len(msg.reader_gid_seq)}, w={len(msg.writer_gid_seq)})",
+        }
+    if msg_type == "FieldType":
+        nt = msg.nested_type_name
+        violated = len(nt) > 255
+        return {
+            "type_id": int(msg.type_id),
+            "capacity": int(msg.capacity),
+            "string_capacity": int(msg.string_capacity),
+            "nested_type_name": nt[:300],
+            "nested_type_name_len": len(nt),
+            "has_nul": ("\x00" in nt),
+            "bound_violated": violated,
+            "bound_detail": (f"nested_type_name_len={len(nt)}>255" if violated else None),
+            "repr": f"FieldType(id={msg.type_id}, cap={msg.capacity}, scap={msg.string_capacity}, name={nt[:64]!r}({len(nt)}))",
+        }
+    if msg_type == "SolidPrimitive":
+        dims = [_safe_float(x) for x in list(msg.dimensions)[:16]]
+        dlen = len(msg.dimensions)
+        plen = len(msg.polygon.points)
+        violated = dlen > 3
+        return {
+            "type": int(msg.type),
+            "dimensions": dims,
+            "dimensions_len": dlen,
+            "polygon_points_len": plen,
+            "bound_violated": violated,
+            "bound_detail": (f"dimensions_len={dlen}>3" if violated else None),
+            "repr": f"SolidPrimitive(type={msg.type}, dims={dims}(len={dlen}), pts={plen})",
+        }
+    if msg_type == "ParameterDescriptor":
+        fp_len = len(msg.floating_point_range)
+        int_len = len(msg.integer_range)
+        violated = (fp_len > 1) or (int_len > 1)
+        return {
+            "name": msg.name[:256],
+            "type": int(msg.type),
+            "description": msg.description[:256],
+            "read_only": bool(msg.read_only),
+            "dynamic_typing": bool(msg.dynamic_typing),
+            "fp_range_len": fp_len,
+            "int_range_len": int_len,
+            "has_nul": ("\x00" in msg.name) or ("\x00" in msg.description),
+            "bound_violated": violated,
+            "bound_detail": (f"fp_range={fp_len}>1 or int_range={int_len}>1" if violated else None),
+            "repr": f"ParameterDescriptor(name={msg.name[:48]!r}, ro={msg.read_only}, fp={fp_len}, int={int_len})",
+        }
+    if msg_type == "ParameterEvent":
+        first_p = None
+        if msg.new_parameters:
+            p = msg.new_parameters[0]
+            first_p = {
+                "name": p.name[:128],
+                "type": int(p.value.type),
+                "bool_value": bool(p.value.bool_value),
+                "integer_value": int(p.value.integer_value),
+                "double_value": _safe_float(p.value.double_value),
+                "string_value": p.value.string_value[:128],
+                "byte_array_len": len(p.value.byte_array_value),
+                "string_array_len": len(p.value.string_array_value),
+            }
+        return {
+            "node": msg.node[:256],
+            "stamp_sec": int(msg.stamp.sec),
+            "new_count": len(msg.new_parameters),
+            "changed_count": len(msg.changed_parameters),
+            "deleted_count": len(msg.deleted_parameters),
+            "first_param": first_p,
+            "has_nul": ("\x00" in msg.node),
+            "bound_violated": False,
+            "repr": f"ParameterEvent(node={msg.node[:48]!r}, new={len(msg.new_parameters)}, chg={len(msg.changed_parameters)})",
+        }
+    if msg_type == "DiagnosticArray":
+        first_s = None
+        if msg.status:
+            st = msg.status[0]
+            first_kv = (
+                {"key": st.values[0].key[:64], "value": st.values[0].value[:64]}
+                if st.values
+                else None
+            )
+            first_s = {
+                "name": st.name[:128],
+                "message": st.message[:128],
+                "values_count": len(st.values),
+                "first_kv": first_kv,
+            }
+        return {
+            "frame_id": msg.header.frame_id[:256],
+            "status_count": len(msg.status),
+            "first_status": first_s,
+            "has_nul": ("\x00" in msg.header.frame_id),
+            "bound_violated": False,
+            "repr": f"DiagnosticArray(frame={msg.header.frame_id[:48]!r}, statuses={len(msg.status)})",
+        }
+    if msg_type == "KeyedWString":
+        kt = msg.key_tag
+        violated = len(kt) > 64
+        return {
+            "id": int(msg.id),
+            "key_tag": kt[:128],
+            "key_tag_len": len(kt),
+            "wtext": msg.wtext[:128],
+            "wtext_len": len(msg.wtext),
+            "payload_len": len(msg.payload),
+            "bound_violated": violated,
+            "bound_detail": (f"key_tag_len={len(kt)}>64" if violated else None),
+            "repr": f"KeyedWString(id={msg.id}, key={kt[:32]!r}({len(kt)}), wlen={len(msg.wtext)})",
+        }
+    return {"bound_violated": False, "repr": repr(msg)[:256]}
 
 def main():
     topic = sys.argv[1]
@@ -347,7 +568,7 @@ def main():
     cls = MSG_MAP[msg_type]
     qos = QoSProfile(
         history=HistoryPolicy.KEEP_LAST,
-        depth=16,
+        depth=32,
         reliability=(ReliabilityPolicy.BEST_EFFORT if reliability == "best_effort" else ReliabilityPolicy.RELIABLE),
     )
     rclpy.init()
@@ -359,7 +580,7 @@ def main():
     print(json.dumps({"event": "ready", "ts": round(time.monotonic(), 4)}), flush=True)
     deadline = time.monotonic() + duration
     while time.monotonic() < deadline:
-        rclpy.spin_once(node, timeout_sec=0.05)
+        rclpy.spin_once(node, timeout_sec=0.04)
     print(json.dumps({"event": "done", "ts": round(time.monotonic(), 4)}), flush=True)
     node.destroy_node()
     rclpy.shutdown()
@@ -369,23 +590,51 @@ if __name__ == "__main__":
 """
 
 _PUBLISHER_WORKER = r"""
-import json, sys, time
+import json, math, sys, time
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from std_msgs.msg import Bool, Float64, String, UInt8MultiArray
+from rmw_dds_common.msg import NodeEntitiesInfo, Gid
+from type_description_interfaces.msg import FieldType
+from shape_msgs.msg import SolidPrimitive
+from geometry_msgs.msg import Point32
+from rcl_interfaces.msg import (
+    FloatingPointRange,
+    IntegerRange,
+    Parameter,
+    ParameterDescriptor,
+    ParameterEvent,
+    ParameterValue,
+)
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 
 MSG_MAP = {
     "String": String,
     "Bool": Bool,
     "Float64": Float64,
     "UInt8MultiArray": UInt8MultiArray,
+    "NodeEntitiesInfo": NodeEntitiesInfo,
+    "FieldType": FieldType,
+    "SolidPrimitive": SolidPrimitive,
+    "ParameterDescriptor": ParameterDescriptor,
+    "ParameterEvent": ParameterEvent,
+    "DiagnosticArray": DiagnosticArray,
 }
+try:
+    from r2f_s5_msgs.msg import KeyedWString
+    MSG_MAP["KeyedWString"] = KeyedWString
+except Exception:
+    pass
 
-def make_msg(msg_type, phase, nonce, idx):
+def make_msg(msg_type, phase, nonce, idx, variant="normal"):
+    tag = f"{phase}_{nonce}_{idx}"
     if msg_type == "String":
         m = String()
-        m.data = f"{phase}_{nonce}_{idx}"
+        if variant == "boundary_255":
+            m.data = f"{tag}_" + ("Z" * max(0, 255 - len(tag) - 1))
+        else:
+            m.data = tag
         return m
     if msg_type == "Bool":
         m = Bool()
@@ -393,12 +642,107 @@ def make_msg(msg_type, phase, nonce, idx):
         return m
     if msg_type == "Float64":
         m = Float64()
-        m.data = 123.5 if phase == "SEED" else (777.25 + float(idx))
+        if variant == "extreme_float":
+            m.data = -1.7976931348623157e+308 if idx == 0 else float("inf")
+        else:
+            m.data = 123.5 if phase == "SEED" else (777.25 + float(idx))
         return m
     if msg_type == "UInt8MultiArray":
         m = UInt8MultiArray()
-        tag = f"{phase}_{nonce}_{idx}".encode("ascii")
-        m.data = list(tag)
+        m.data = list(tag.encode("ascii"))
+        return m
+    if msg_type == "NodeEntitiesInfo":
+        m = NodeEntitiesInfo()
+        if variant == "max_bound":
+            m.node_namespace = ("/" + tag + "_" + "N" * 256)[:256]
+            m.node_name = (tag + "_" + "M" * 256)[:256]
+        else:
+            m.node_namespace = f"/{tag}"
+            m.node_name = f"node_{tag}"
+        g = Gid()
+        g.data = [idx & 0xFF] * 16
+        m.reader_gid_seq = [g]
+        m.writer_gid_seq = [g]
+        return m
+    if msg_type == "FieldType":
+        m = FieldType()
+        m.type_id = 17 if phase == "SEED" else (30 + (idx % 10))
+        m.capacity = 0x0102030405060708 if variant == "max_bound" else (1000 + idx)
+        m.string_capacity = 255
+        if variant == "max_bound":
+            m.nested_type_name = (tag + "_" + "T" * 255)[:255]
+        else:
+            m.nested_type_name = tag[:255]
+        return m
+    if msg_type == "SolidPrimitive":
+        m = SolidPrimitive()
+        m.type = 1 if phase == "SEED" else 2
+        if phase == "SEED":
+            m.dimensions = [1.25, 2.5, 3.75]
+        else:
+            m.dimensions = [777.25 + float(idx), 2.0, 3.0]
+        pt = Point32()
+        pt.x, pt.y, pt.z = 1.0, 2.0, float(idx)
+        m.polygon.points = [pt]
+        return m
+    if msg_type == "ParameterDescriptor":
+        m = ParameterDescriptor()
+        m.name = tag
+        m.type = 4
+        m.description = f"desc_{tag}"
+        m.additional_constraints = "c0"
+        m.read_only = (phase == "HEALTH")
+        m.dynamic_typing = False
+        fp = FloatingPointRange()
+        fp.from_value, fp.to_value, fp.step = -10.5, 10.5, 0.5
+        ir = IntegerRange()
+        ir.from_value, ir.to_value, ir.step = -100, 100, 1
+        m.floating_point_range = [fp]
+        m.integer_range = [ir]
+        return m
+    if msg_type == "ParameterEvent":
+        m = ParameterEvent()
+        m.stamp.sec = 1700000000 + idx
+        m.stamp.nanosec = 123456
+        m.node = f"/{tag}"
+        p = Parameter()
+        p.name = f"p_{tag}"
+        pv = ParameterValue()
+        pv.type = 4
+        pv.bool_value = (phase == "HEALTH")
+        pv.integer_value = 42 + idx
+        pv.double_value = 3.14159 + float(idx)
+        pv.string_value = f"val_{tag}"
+        pv.byte_array_value = [bytes([b]) for b in b"ABCD"]
+        pv.bool_array_value = [True, False]
+        pv.integer_array_value = [1, 2, 3]
+        pv.double_array_value = [1.5, 2.5]
+        pv.string_array_value = [f"s0_{tag}", "s1"]
+        p.value = pv
+        m.new_parameters = [p]
+        m.changed_parameters = []
+        m.deleted_parameters = []
+        return m
+    if msg_type == "DiagnosticArray":
+        m = DiagnosticArray()
+        m.header.frame_id = tag
+        st = DiagnosticStatus()
+        st.level = b"\x00"
+        st.name = f"st_{tag}"
+        st.message = f"msg_{tag}"
+        st.hardware_id = "hw0"
+        kv = KeyValue()
+        kv.key = "k0"
+        kv.value = f"v_{tag}"
+        st.values = [kv]
+        m.status = [st]
+        return m
+    if msg_type == "KeyedWString":
+        m = KeyedWString()
+        m.id = 1 if phase == "SEED" else (100 + idx)
+        m.key_tag = tag[:64]
+        m.wtext = f"W_{tag}"
+        m.payload = list(b"KEYPAY")
         return m
     raise ValueError(msg_type)
 
@@ -407,31 +751,38 @@ def main():
     msg_type = sys.argv[2]
     reliability = sys.argv[3]
     nonce = sys.argv[4]
+    variant = sys.argv[5] if len(sys.argv) > 5 else "normal"
     cls = MSG_MAP[msg_type]
     qos = QoSProfile(
         history=HistoryPolicy.KEEP_LAST,
-        depth=16,
+        depth=32,
         reliability=(ReliabilityPolicy.BEST_EFFORT if reliability == "best_effort" else ReliabilityPolicy.RELIABLE),
     )
     rclpy.init()
     node = Node("r2f_s5_pub", enable_rosout=False, start_parameter_services=False)
     pub = node.create_publisher(cls, topic, qos)
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + 4.0
     while pub.get_subscription_count() == 0 and time.monotonic() < deadline:
         rclpy.spin_once(node, timeout_sec=0.05)
-    time.sleep(0.12)
-    pub.publish(make_msg(msg_type, "SEED", nonce, 0))
+    time.sleep(0.15)
+    pub.publish(make_msg(msg_type, "SEED", nonce, 0, variant=variant))
     rclpy.spin_once(node, timeout_sec=0.05)
     print(json.dumps({"event": "seed_sent", "matched": pub.get_subscription_count()}), flush=True)
-    # Wait for harness signal to send post-mutation healthy probes
-    cmd = sys.stdin.readline().strip()
-    if cmd == "health":
-        for i in range(5):
-            pub.publish(make_msg(msg_type, "HEALTH", nonce, i))
+    for raw_cmd in sys.stdin:
+        cmd = raw_cmd.strip()
+        if cmd == "health":
+            for i in range(5):
+                pub.publish(make_msg(msg_type, "HEALTH", nonce, i, variant="normal"))
+                rclpy.spin_once(node, timeout_sec=0.05)
+                time.sleep(0.08)
+            print(json.dumps({"event": "health_sent", "count": 5}), flush=True)
+        elif cmd == "probe_variant":
+            pub.publish(make_msg(msg_type, "PROBE", nonce, 0, variant=variant))
             rclpy.spin_once(node, timeout_sec=0.05)
-            time.sleep(0.08)
-        print(json.dumps({"event": "health_sent", "count": 5}), flush=True)
-    time.sleep(0.15)
+            print(json.dumps({"event": "probe_sent"}), flush=True)
+        elif cmd == "quit":
+            break
+    time.sleep(0.12)
     node.destroy_node()
     rclpy.shutdown()
 
@@ -452,16 +803,56 @@ from r2f.runtime.rtps_wire_carrier import (
 )
 from r2f.modules.s5.mutators import materialize_wire_packets
 
+def sample_proc(pid):
+    if pid is None:
+        return None
+    status_path = Path(f"/proc/{pid}/status")
+    if not status_path.exists():
+        return None
+    out = {}
+    try:
+        for line in status_path.read_text().splitlines():
+            if line.startswith(("VmRSS:", "VmSize:", "Threads:")):
+                k, v = line.split(":", 1)
+                parts = v.strip().split()
+                if parts and parts[0].isdigit():
+                    out[k] = int(parts[0])
+        fd_dir = Path(f"/proc/{pid}/fd")
+        if fd_dir.exists():
+            out["fd_count"] = len(list(fd_dir.iterdir()))
+    except OSError:
+        return None
+    return out
+
+def _env_for_rmw(base_env, rmw, fastdds_xml_path, malloc_perturb=None):
+    env = dict(base_env)
+    env["RMW_IMPLEMENTATION"] = rmw
+    if rmw == "rmw_fastrtps_cpp":
+        env["FASTDDS_DEFAULT_PROFILES_FILE"] = fastdds_xml_path
+        env["FASTRTPS_DEFAULT_PROFILES_FILE"] = fastdds_xml_path
+    else:
+        env.pop("FASTDDS_DEFAULT_PROFILES_FILE", None)
+        env.pop("FASTRTPS_DEFAULT_PROFILES_FILE", None)
+    if malloc_perturb is not None and str(malloc_perturb) != "":
+        env["MALLOC_PERTURB_"] = str(malloc_perturb)
+    return env
+
 def main():
     spec = json.loads(Path(sys.argv[2]).read_text())
     result_path = Path(sys.argv[3])
+    fastdds_xml_path = sys.argv[4]
 
     topic = spec["topic"]
     msg_type = spec["msg_type"]
     reliability = spec["reliability"]
     nonce = spec["nonce"]
+    mode = spec.get("mode", "single_shot")
+    sub_rmw = spec.get("sub_rmw") or os.environ.get("RMW_IMPLEMENTATION")
+    pub_rmw = spec.get("pub_rmw") or sub_rmw
     sub_duration = float(spec.get("sub_duration_sec", 3.6))
     mutation_spec = spec["mutation_spec"]
+    pub_variant = str(spec.get("pub_variant", "normal"))
+    malloc_perturb = spec.get("malloc_perturb")
 
     captured = []
     stop_sniff = threading.Event()
@@ -500,18 +891,23 @@ def main():
     sniffer = threading.Thread(target=sniff_loop, daemon=True)
     sniffer.start()
 
+    sub_env = _env_for_rmw(os.environ, sub_rmw, fastdds_xml_path, malloc_perturb=malloc_perturb)
+    pub_env = _env_for_rmw(os.environ, pub_rmw, fastdds_xml_path, malloc_perturb=None)
+
     p_sub = subprocess.Popen(
         [sys.executable, "-c", _SUBSCRIBER_WORKER, topic, msg_type, reliability, str(sub_duration)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=sub_env,
     )
     p_pub = subprocess.Popen(
-        [sys.executable, "-c", _PUBLISHER_WORKER, topic, msg_type, reliability, nonce],
+        [sys.executable, "-c", _PUBLISHER_WORKER, topic, msg_type, reliability, nonce, pub_variant],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env=pub_env,
     )
 
     sub_lines = []
@@ -523,7 +919,6 @@ def main():
     sub_reader.start()
 
     seed_info = {}
-    t_seed_deadline = time.monotonic() + 3.5
     if p_pub.stdout is not None:
         raw_line = p_pub.stdout.readline()
         if raw_line.strip():
@@ -537,19 +932,29 @@ def main():
         sniffer.join(timeout=1.0)
         captured.clear()
     else:
-        # Wait briefly for captured user DATA packet and subscriber seed receipt
-        wait_end = time.monotonic() + 0.8
+        wait_end = time.monotonic() + 1.0
         while (not captured or not any('"event": "rx"' in ln for _, ln in sub_lines)) and time.monotonic() < wait_end:
             time.sleep(0.03)
         stop_sniff.set()
         sniffer.join(timeout=1.0)
 
+    proc_pre = sample_proc(p_sub.pid)
     template = captured[-1] if captured else None
     injected_records = []
     inject_ts = None
     inject_error = None
 
-    if template is not None:
+    if mode == "cross_rmw_roundtrip":
+        # Positive wire interoperability test: send variant probe directly between pub_rmw and sub_rmw.
+        inject_ts = time.monotonic()
+        if p_pub.stdin is not None and p_pub.poll() is None:
+            try:
+                p_pub.stdin.write("probe_variant\n")
+                p_pub.stdin.flush()
+            except OSError as exc:
+                inject_error = f"probe_write_error: {exc}"
+        time.sleep(0.35)
+    elif template is not None:
         try:
             packets = materialize_wire_packets(template, mutation_spec)
             inject_ts = time.monotonic()
@@ -558,14 +963,18 @@ def main():
                 for idx, pkt_info in enumerate(packets):
                     raw_pkt = pkt_info["bytes"]
                     udp.sendto(raw_pkt, ("127.0.0.1", template.dst_port))
-                    injected_records.append({
+                    # For large bursts (> 32 packets), keep hex for first 8 & last 2 packets to stay compact.
+                    keep_hex = (len(packets) <= 32) or (idx < 8) or (idx >= len(packets) - 2)
+                    rec = {
                         "index": idx,
                         "submessage_kind": pkt_info["submessage_kind"],
                         "seq_num": pkt_info["seq_num"],
                         "size": len(raw_pkt),
-                        "raw_hex": raw_pkt.hex(),
                         "raw_sha256": hashlib.sha256(raw_pkt).hexdigest(),
-                    })
+                    }
+                    if keep_hex:
+                        rec["raw_hex"] = raw_pkt.hex()
+                    injected_records.append(rec)
                     delay_ms = float(pkt_info.get("delay_ms", 0.0))
                     if delay_ms > 0:
                         time.sleep(delay_ms / 1000.0)
@@ -574,15 +983,18 @@ def main():
         except Exception as exc:
             inject_error = f"{type(exc).__name__}: {exc}"
 
-    # Pause to let subscriber process mutated packet(s) before health probes
-    time.sleep(0.45)
+    time.sleep(0.55 if mode == "burst_stateful" else 0.45)
+    proc_post = sample_proc(p_sub.pid)
     health_ts = time.monotonic()
     if p_pub.stdin is not None and p_pub.poll() is None:
         try:
-            p_pub.stdin.write("health\n")
+            p_pub.stdin.write("health\nquit\n")
             p_pub.stdin.flush()
         except OSError:
             pass
+
+    time.sleep(0.5)
+    proc_pre_exit = sample_proc(p_sub.pid)
 
     sub_timed_out = False
     try:
@@ -618,13 +1030,25 @@ def main():
             parsed["phase"] = phase
             rx_events.append(parsed)
 
+    rss_delta_kb = None
+    fd_delta = None
+    if proc_pre and proc_post and "VmRSS" in proc_pre and "VmRSS" in proc_post:
+        rss_delta_kb = int(proc_post["VmRSS"]) - int(proc_pre["VmRSS"])
+    if proc_pre and proc_post and "fd_count" in proc_pre and "fd_count" in proc_post:
+        fd_delta = int(proc_post["fd_count"]) - int(proc_pre["fd_count"])
+
     payload = {
-        "schema": "r2f.s5-wire-raw/v1",
+        "schema": "r2f.s5-wire-raw/v2",
+        "mode": mode,
         "topic": topic,
         "msg_type": msg_type,
         "reliability": reliability,
         "nonce": nonce,
-        "rmw": os.environ.get("RMW_IMPLEMENTATION"),
+        "rmw": sub_rmw,
+        "pub_rmw": pub_rmw,
+        "sub_rmw": sub_rmw,
+        "pub_variant": pub_variant,
+        "malloc_perturb": malloc_perturb,
         "domain_id": int(os.environ.get("ROS_DOMAIN_ID", "0")),
         "sniff_error": sniff_error[0] if sniff_error else None,
         "inject_error": inject_error,
@@ -633,6 +1057,13 @@ def main():
         "template": template.to_summary() if template is not None else None,
         "injected_packets": injected_records,
         "rx_events": rx_events,
+        "proc_metrics": {
+            "pre_inject": proc_pre,
+            "post_inject": proc_post,
+            "pre_exit": proc_pre_exit,
+            "rss_delta_kb": rss_delta_kb,
+            "fd_delta": fd_delta,
+        },
         "subscriber_exit": {
             "returncode": p_sub.returncode,
             "signal_name": _signal_name(p_sub.returncode),
@@ -670,9 +1101,15 @@ class RtpsWireCarrier:
         output_dir = Path(execution["output_dir"]).resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
         rmw = str(execution["rmw"])
+        pub_rmw = str(prepared.get("pub_rmw") or execution.get("pub_rmw") or rmw)
+        sub_rmw = str(prepared.get("sub_rmw") or execution.get("sub_rmw") or rmw)
         domain_id = int(execution["domain_id"])
         ros_setup = str(execution.get("ros_setup", "/opt/ros/jazzy/setup.bash"))
-        sub_duration = float(execution.get("sub_duration_sec", 3.6))
+        overlay_setup = execution.get("idl_overlay_setup") or os.environ.get("R2F_S5_IDL_OVERLAY_SETUP")
+        mode = str(prepared.get("mode", "single_shot"))
+        default_dur = 4.4 if mode == "burst_stateful" else 3.6
+        sub_duration = float(execution.get("sub_duration_sec", default_dur))
+        malloc_perturb = execution.get("malloc_perturb", os.environ.get("MALLOC_PERTURB_"))
 
         msg_type = str(prepared["msg_type"])
         if msg_type not in SUPPORTED_MSG_TYPES:
@@ -683,11 +1120,16 @@ class RtpsWireCarrier:
 
         src_root = str(Path(__file__).resolve().parents[2])
         spec_payload = {
+            "mode": mode,
             "topic": topic,
             "msg_type": msg_type,
             "reliability": reliability,
             "nonce": nonce,
+            "sub_rmw": sub_rmw,
+            "pub_rmw": pub_rmw,
+            "pub_variant": str(prepared.get("pub_variant", "normal")),
             "sub_duration_sec": sub_duration,
+            "malloc_perturb": malloc_perturb,
             "mutation_spec": dict(prepared["mutation_spec"]),
         }
 
@@ -703,19 +1145,18 @@ class RtpsWireCarrier:
             fastdds_xml.write_text(_FASTDDS_UDPV4_XML)
 
             env = dict(os.environ)
-            env["RMW_IMPLEMENTATION"] = rmw
+            env["RMW_IMPLEMENTATION"] = sub_rmw
             env["ROS_DOMAIN_ID"] = str(domain_id)
-            if rmw == "rmw_fastrtps_cpp":
-                env["FASTDDS_DEFAULT_PROFILES_FILE"] = str(fastdds_xml)
-                env["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(fastdds_xml)
-            else:
-                env.pop("FASTDDS_DEFAULT_PROFILES_FILE", None)
-                env.pop("FASTRTPS_DEFAULT_PROFILES_FILE", None)
+
+            source_overlay_cmd = ""
+            if overlay_setup and Path(str(overlay_setup)).is_file():
+                source_overlay_cmd = f"source {overlay_setup} && "
 
             bash_cmd = (
                 "ip link set lo up && "
                 f"source {ros_setup} && "
-                f"{sys.executable} {harness_path} {src_root} {spec_path} {result_path}"
+                f"{source_overlay_cmd}"
+                f"{sys.executable} {harness_path} {src_root} {spec_path} {result_path} {fastdds_xml}"
             )
             started = time.monotonic()
             proc = subprocess.run(
@@ -723,7 +1164,7 @@ class RtpsWireCarrier:
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=max(15.0, sub_duration + 12.0),
+                timeout=max(18.0, sub_duration + 14.0),
                 check=False,
             )
             elapsed = round(time.monotonic() - started, 4)
@@ -732,17 +1173,21 @@ class RtpsWireCarrier:
                 raw_data = json.loads(result_path.read_text())
             else:
                 raw_data = {
-                    "schema": "r2f.s5-wire-raw/v1",
+                    "schema": "r2f.s5-wire-raw/v2",
+                    "mode": mode,
                     "topic": topic,
                     "msg_type": msg_type,
                     "reliability": reliability,
                     "nonce": nonce,
-                    "rmw": rmw,
+                    "rmw": sub_rmw,
+                    "pub_rmw": pub_rmw,
+                    "sub_rmw": sub_rmw,
                     "domain_id": domain_id,
                     "template_captured": False,
                     "template": None,
                     "injected_packets": [],
                     "rx_events": [],
+                    "proc_metrics": {},
                     "subscriber_exit": {
                         "returncode": proc.returncode,
                         "signal_name": _signal_name(proc.returncode),
@@ -754,7 +1199,9 @@ class RtpsWireCarrier:
 
         raw_data["elapsed_sec"] = elapsed
         raw_data["operator_id"] = prepared["operator_id"]
+        raw_data["operator_chain"] = prepared.get("operator_chain", prepared["operator_id"])
         raw_data["family"] = prepared["family"]
+        raw_data["capabilities"] = list(prepared.get("capabilities", []))
         raw_data["expect_invalid"] = bool(prepared.get("expect_invalid", True))
         raw_data["target_id"] = getattr(scenario, "target_id", "wire.cdr_payload_bounds.fuzz_v1")
 

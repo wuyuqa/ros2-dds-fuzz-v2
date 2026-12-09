@@ -1,0 +1,54 @@
+{
+  "schema_version": "r2f.s1-cross-rmw-profile/v1",
+  "profile_id": "s1-cross-rmw-discovery-v1",
+  "campaign_kind": "exploratory",
+  "allow_dirty_explore": true,
+  "cross_rmw_discovery": true,
+  "rmws": [
+    "rmw_fastrtps_cpp",
+    "rmw_cyclonedds_cpp"
+  ],
+  "description": "Fast DDS <-> Cyclone DDS same-domain cross-RMW discovery, namespace qualification, and QoS compatibility matrix (DDS_three S1.B3/S1.B4).",
+  "scenarios": [
+    {
+      "scenario_id": "fast_pub_to_cyclone_sub_reliable",
+      "pub_rmw": "rmw_fastrtps_cpp",
+      "sub_rmw": "rmw_cyclonedds_cpp",
+      "pub_reliability": "reliable",
+      "sub_reliability": "reliable",
+      "namespace": "/r2f_xrmw_ns",
+      "expect_match": true
+    },
+    {
+      "scenario_id": "cyclone_pub_to_fast_sub_reliable",
+      "pub_rmw": "rmw_cyclonedds_cpp",
+      "sub_rmw": "rmw_fastrtps_cpp",
+      "pub_reliability": "reliable",
+      "sub_reliability": "reliable",
+      "namespace": "/r2f_xrmw_ns",
+      "expect_match": true
+    },
+    {
+      "scenario_id": "fast_best_effort_to_cyclone_reliable_incompatible",
+      "pub_rmw": "rmw_fastrtps_cpp",
+      "sub_rmw": "rmw_cyclonedds_cpp",
+      "pub_reliability": "best_effort",
+      "sub_reliability": "reliable",
+      "namespace": "/r2f_xrmw_qos",
+      "expect_match": false
+    },
+    {
+      "scenario_id": "cyclone_best_effort_to_fast_reliable_incompatible",
+      "pub_rmw": "rmw_cyclonedds_cpp",
+      "sub_rmw": "rmw_fastrtps_cpp",
+      "pub_reliability": "best_effort",
+      "sub_reliability": "reliable",
+      "namespace": "/r2f_xrmw_qos",
+      "expect_match": false
+    }
+  ],
+  "runtime": {
+    "duration_sec": 2.8,
+    "ros_setup": "/opt/ros/jazzy/setup.bash"
+  }
+}
