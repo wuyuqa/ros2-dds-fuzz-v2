@@ -29,6 +29,7 @@ from r2f.campaign.runner import (RUNTIME_BOUNDARIES, run_exploratory_cycle,
                                  runtime_for_boundary)
 from r2f.campaign.scheduler import ExploratoryScheduler
 from r2f.campaign.sut_support import policy_from as candidate_policy
+from r2f.modules.s5.runner import is_s5_profile, run_s5_cycle
 
 
 def _atomic_json(path, value):
@@ -99,6 +100,66 @@ def main(argv=None):
 
     profile = json.loads(args.exploratory_profile.read_text())
     source = source_manifest(Path(__file__).resolve().parents[1])
+
+    if is_s5_profile(profile):
+        root = args.output_root.resolve()
+        if root.exists() and any(root.iterdir()):
+            parser.error("output root must be new or empty: " + str(root))
+        root.mkdir(parents=True, exist_ok=True)
+        campaign_id = "fuzz-" + uuid.uuid4().hex
+        out = root / "cycle-0000"
+        result = run_s5_cycle(
+            out,
+            profile=profile,
+            cycle_id=args.cycle_id,
+            run_id=f"{campaign_id}.0000",
+            execute=args.execute,
+            domain_id=args.domain_id,
+            seed=0 if args.seed is None else args.seed,
+            max_inputs=args.max_total_inputs,
+            max_seconds=args.max_wall_seconds,
+            stop_on_candidate=bool(args.stop_on_candidate),
+            stop_on_anomaly=bool(args.stop_on_anomaly),
+            source_manifest=source,
+        )
+        cycle = {
+            "index": 0,
+            "output_dir": str(out),
+            "run_id": result["run_id"],
+            "profile_id": result.get("profile_id"),
+            "module_id": "s5",
+            "stop_reason": result.get("stop_reason"),
+            "candidate_stop": result.get("candidate_stop"),
+            "candidate_count": result.get("candidate_count", 0),
+            "differential_count": result.get("differential_count", 0),
+            "abort": None,
+            "selected": result["budget"]["selected"],
+            "actual": result["budget"]["actual"],
+            "executed": result["budget"]["executed"],
+        }
+        summary = {
+            "schema": "r2f.fuzz-campaign-driver/v1",
+            "module_id": "s5",
+            "output_root": str(root),
+            "campaign_id": campaign_id,
+            "profile_id": profile.get("profile_id"),
+            "cycle_id": args.cycle_id,
+            "source_manifest": source,
+            "execute": bool(args.execute),
+            "status": "stopped",
+            "stop_reason": result.get("stop_reason"),
+            "total_selected": result["budget"]["selected"],
+            "cycles": [cycle],
+            "final_cycle": cycle,
+            "candidate_ledger_path": result.get("candidate_ledger_path"),
+        }
+        _atomic_json(root / "campaign-journal.json", summary)
+        print(json.dumps({key: summary[key] for key in
+                          ("stop_reason", "total_selected", "cycles", "output_root")}, indent=2))
+        if not args.execute:
+            return 0
+        return 0 if result.get("candidate_count", 0) > 0 else 1
+
     try:
         policy = candidate_policy(profile, confirm_repeats=args.confirm_repeats,
                                   stop_on_candidate=args.stop_on_candidate or None)

@@ -25,3 +25,8 @@ test = ["pytest>=7.4,<10", "pytest-xdist>=3.5,<4", "setuptools>=61", "wheel"]
 minversion = "7.4"
 testpaths = ["tests"]
 pythonpath = ["src", "tests"]
+markers = [
+    "s1_fast: fast S1 blackbox closure unit tests (< 5s)",
+    "s5: S5 wire CDR/RTPS fuzz module unit tests (< 5s)",
+    "legacy_audit: historical S1 contract and audit test suite",
+]

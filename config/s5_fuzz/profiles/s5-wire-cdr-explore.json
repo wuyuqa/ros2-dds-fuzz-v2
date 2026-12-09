@@ -1,0 +1,47 @@
+{
+  "schema_version": "r2f.s5-fuzz-profile/v1",
+  "profile_id": "s5-wire-cdr-explore-v1",
+  "description": "Blackbox S5_WIRE_CDR_PAYLOAD exploration profile covering DDS_three S5.B1-S5.B5 across Fast DDS and Cyclone DDS.",
+  "rmws": [
+    "rmw_fastrtps_cpp",
+    "rmw_cyclonedds_cpp"
+  ],
+  "reliabilities": [
+    "reliable"
+  ],
+  "operators": [
+    "b1.encap_cdr_be_mismatch",
+    "b1.encap_cdr_be_valid",
+    "b1.encap_xcdr2_mismatch",
+    "b1.encap_unknown_kind",
+    "b1.padding_misaligned_options",
+    "b2.str_len_zero",
+    "b2.str_len_one_no_nul",
+    "b2.str_len_256_truncated",
+    "b2.str_len_plus_one_truncated",
+    "b2.str_len_int32_max",
+    "b2.str_len_uint32_max",
+    "b2.seq_len_uint32_max",
+    "b2.payload_truncated_encap_only",
+    "b3.bool_non_canonical_255",
+    "b3.bool_non_canonical_2",
+    "b3.str_missing_nul_terminator",
+    "b3.str_embedded_nul",
+    "b3.float64_nan",
+    "b4.key_only_truncated",
+    "b4.data_and_key_both_set",
+    "b5.frag_sample_size_huge",
+    "b5.frag_size_zero",
+    "b5.frag_out_of_order_dup_missing_tail",
+    "b5.frag_starting_num_overflow",
+    "b5.frag_valid_reassembly_control"
+  ],
+  "budget": {
+    "max_inputs": 50,
+    "max_seconds": 360
+  },
+  "runtime": {
+    "sub_duration_sec": 3.4,
+    "ros_setup": "/opt/ros/jazzy/setup.bash"
+  }
+}

@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
+pytestmark = pytest.mark.s1_fast
+
 from r2f.campaign.corpus import corpus_from_profile
 from r2f.campaign.identity import source_identity_admitted
 from r2f.campaign.topology_adapter import _detect_sut_signal_crashes, _is_signal_returncode
