@@ -204,11 +204,152 @@ S3_FAMILIES: tuple[TaxonomyFamily, ...] = (
     ),
 )
 
+S8_FAMILIES: tuple[TaxonomyFamily, ...] = (
+    TaxonomyFamily(
+        family_id="S8.B1",
+        l0_group="L0_DCPS_API_QOS",
+        l2_module="S8_ENTITY_API_LIFECYCLE_STATUS",
+        title="Entity lifecycle transitions, cleanup/recreate & inflight traffic safety",
+        historical_bug_count=3,
+        capabilities=(
+            TaxonomyCapability(
+                "S8.B1.lifecycle_transition_churn",
+                "S8.B1",
+                "External /change_state lifecycle configure/activate/deactivate/cleanup entity churn",
+            ),
+            TaxonomyCapability(
+                "S8.B1.inflight_traffic_during_cleanup_recreate",
+                "S8.B1",
+                "Concurrent external traffic during target cleanup & same-topic QoS recreation",
+            ),
+        ),
+    ),
+    TaxonomyFamily(
+        family_id="S8.B2",
+        l0_group="L0_DCPS_API_QOS",
+        l2_module="S8_ENTITY_API_LIFECYCLE_STATUS",
+        title="Listener & status event callback dispatch, count conservation & executor concurrency",
+        historical_bug_count=19,
+        capabilities=(
+            TaxonomyCapability(
+                "S8.B2.peer_churn_matched_count_conservation",
+                "S8.B2",
+                "External multi-peer join/leave churn & Matched callback current_count zero-conservation",
+            ),
+            TaxonomyCapability(
+                "S8.B2.incompatible_qos_and_type_event_storm",
+                "S8.B2",
+                "External incompatible QoS & conflicting topic-type endpoint burst on EventCallbacks",
+            ),
+            TaxonomyCapability(
+                "S8.B2.deadline_liveliness_msglost_event_race",
+                "S8.B2",
+                "Concurrent external stall, sequence gap & lease drop racing deadline/liveliness/message_lost callbacks",
+            ),
+            TaxonomyCapability(
+                "S8.B2.single_threaded_executor_callback_ordering",
+                "S8.B2",
+                "SingleThreadedExecutor data callback & multi-event status callback dispatch consistency",
+            ),
+            TaxonomyCapability(
+                "S8.B2.multithreaded_executor_reentrant_dispatch",
+                "S8.B2",
+                "MultiThreadedExecutor + ReentrantCallbackGroup external burst & lifecycle transition race",
+            ),
+            TaxonomyCapability(
+                "S8.B2.events_executor_queue_dispatch",
+                "S8.B2",
+                "ROS 2 Jazzy C++ EventsExecutor event-queue dispatch under external discovery/message/service burst",
+            ),
+        ),
+    ),
+    TaxonomyFamily(
+        family_id="S8.B3",
+        l0_group="L0_DCPS_API_QOS",
+        l2_module="S8_ENTITY_API_LIFECYCLE_STATUS",
+        title="WaitSet & EventHandle wake bursts, timeout edges & entity teardown concurrency",
+        historical_bug_count=3,
+        capabilities=(
+            TaxonomyCapability(
+                "S8.B3.waitset_multi_entity_wake_storm",
+                "S8.B3",
+                "Target WaitSet polling Topic/Service/EventHandle under concurrent external wake burst & timeout edges",
+            ),
+            TaxonomyCapability(
+                "S8.B3.waitset_cleanup_race_on_remote_trigger",
+                "S8.B3",
+                "External lifecycle entity teardown racing remote packet wakeup on WaitSet",
+            ),
+        ),
+    ),
+    TaxonomyFamily(
+        family_id="S8.B4",
+        l0_group="L0_DCPS_API_QOS",
+        l2_module="S8_ENTITY_API_LIFECYCLE_STATUS",
+        title="SampleInfo wire timestamps, Action/Service session state machines & dynamic filter error hygiene",
+        historical_bug_count=9,
+        capabilities=(
+            TaxonomyCapability(
+                "S8.B4.wire_edge_timestamp_sample_info",
+                "S8.B4",
+                "External RTPS INFO_TS boundary/invalid timestamps driving take_with_info & MessageInfo parsing",
+            ),
+            TaxonomyCapability(
+                "S8.B4.action_goal_cancel_result_race",
+                "S8.B4",
+                "External ActionClient concurrent SendGoal + CancelGoal + GetResult state-machine race",
+            ),
+            TaxonomyCapability(
+                "S8.B4.service_flood_abrupt_client_drop",
+                "S8.B4",
+                "Target ServiceServer (+ introspection) under external request burst & abrupt client teardown",
+            ),
+            TaxonomyCapability(
+                "S8.B4.external_filter_reconfig_hygiene",
+                "S8.B4",
+                "External service-driven dynamic content-filter update transactional rollback & error-state hygiene",
+            ),
+        ),
+    ),
+    TaxonomyFamily(
+        family_id="S8.B5",
+        l0_group="L0_DCPS_API_QOS",
+        l2_module="S8_ENTITY_API_LIFECYCLE_STATUS",
+        title="Multi-peer discovery/data teardown UAF & balanced churn FD/memory hygiene",
+        historical_bug_count=1,
+        capabilities=(
+            TaxonomyCapability(
+                "S8.B5.multi_peer_discovery_data_cleanup_uaf",
+                "S8.B5",
+                "External multi-peer discovery churn + high-rate sample stream racing target entity recreation",
+            ),
+            TaxonomyCapability(
+                "S8.B5.balanced_churn_fd_memory_hygiene",
+                "S8.B5",
+                "Symmetric multi-round external connect/request/cancel/disconnect FD & RSS leak conservation",
+            ),
+        ),
+    ),
+)
+
 TAXONOMY_BY_MODULE: dict[str, tuple[TaxonomyFamily, ...]] = {
     "s5": S5_FAMILIES,
     "s1": S1_FAMILIES,
     "s3": S3_FAMILIES,
+    "s8": S8_FAMILIES,
 }
+
+ALL_DDS_THREE_L2_BUG_COUNTS: dict[str, int] = {
+    "s5": 45,  # S5_WIRE_CDR_PAYLOAD
+    "s8": 35,  # S8_ENTITY_API_LIFECYCLE_STATUS
+    "s4": 32,  # S4_TYPE_SCHEMA_XTYPES
+    "s6": 23,  # S6_TRANSPORT_LOCATOR_REACHABILITY
+    "s3": 20,  # S3_RTPS_DELIVERY_TEMPORAL
+    "s2": 19,  # S2_QOS_POLICY_HISTORY_RESOURCE
+    "s1": 15,  # S1_DISCOVERY_MATCHING_GRAPH
+    "s7": 7,   # S7_SECURITY_POLICY_CRYPTO
+}
+ACTIVE_FOUR_MODULES: tuple[str, ...] = ("s1", "s3", "s5", "s8")
 
 
 def list_capabilities(module_id: str) -> dict[str, TaxonomyCapability]:
@@ -310,3 +451,79 @@ def infer_s1_capabilities(
     if profile.get("cross_rmw_pairs") or (len(set(rmws)) >= 2 and profile.get("cross_rmw_discovery")):
         caps.add("S1.B3.cross_rmw_discovery_matching")
     return caps
+
+
+def compute_global_taxonomy_rollup(
+    module_reports: Mapping[str, Mapping[str, Any]],
+    *,
+    scope: str = "executed",
+) -> dict[str, Any]:
+    """Compute unified 4-module (115 bugs) and full 8-module DDS_three (196 bugs) rollup."""
+    total_196 = sum(ALL_DDS_THREE_L2_BUG_COUNTS.values())
+    active_115 = sum(ALL_DDS_THREE_L2_BUG_COUNTS[m] for m in ACTIVE_FOUR_MODULES)
+
+    active_modules: dict[str, dict[str, Any]] = {}
+    sum_weighted_bugs = 0.0
+    sum_total_caps = 0
+    sum_covered_caps = 0
+
+    for mid in ACTIVE_FOUR_MODULES:
+        bug_count = ALL_DDS_THREE_L2_BUG_COUNTS[mid]
+        total_caps = len(list_capabilities(mid))
+        rep = module_reports.get(mid)
+        if rep is not None:
+            cov_caps = int(rep.get("covered_capabilities", 0))
+            cap_pct = float(rep.get("capability_coverage_pct", 0.0))
+            w_pct = float(rep.get("weighted_coverage_pct", 0.0))
+        else:
+            cov_caps = 0
+            cap_pct = 0.0
+            w_pct = 0.0
+        w_bugs = round(bug_count * (w_pct / 100.0), 4)
+        sum_weighted_bugs += w_bugs
+        sum_total_caps += total_caps
+        sum_covered_caps += cov_caps
+        active_modules[mid] = {
+            "module_id": mid,
+            "l2_module": TAXONOMY_BY_MODULE[mid][0].l2_module,
+            "historical_bug_count": bug_count,
+            "total_capabilities": total_caps,
+            "covered_capabilities": cov_caps,
+            "capability_coverage_pct": round(cap_pct, 2),
+            "weighted_coverage_pct": round(w_pct, 2),
+            "weighted_covered_bugs": round(w_bugs, 2),
+        }
+
+    unimplemented = {
+        mid: cnt
+        for mid, cnt in ALL_DDS_THREE_L2_BUG_COUNTS.items()
+        if mid not in ACTIVE_FOUR_MODULES
+    }
+
+    return {
+        "schema": "r2f.global-taxonomy-rollup/v1",
+        "scope": scope,
+        "active_module_ids": list(ACTIVE_FOUR_MODULES),
+        "active_modules": active_modules,
+        "active_4module_summary": {
+            "historical_bug_denominator": active_115,
+            "weighted_covered_bugs": round(sum_weighted_bugs, 2),
+            "weighted_coverage_pct": round((sum_weighted_bugs / active_115) * 100.0, 2) if active_115 else 0.0,
+            "total_capabilities": sum_total_caps,
+            "covered_capabilities": sum_covered_caps,
+            "capability_coverage_pct": round((sum_covered_caps / sum_total_caps) * 100.0, 2) if sum_total_caps else 0.0,
+            "all_modules_at_least_80_pct": all(
+                active_modules[m]["capability_coverage_pct"] >= 80.0
+                and active_modules[m]["weighted_coverage_pct"] >= 80.0
+                for m in ACTIVE_FOUR_MODULES
+            ),
+        },
+        "full_dds_three_8module_summary": {
+            "total_historical_bug_denominator": total_196,
+            "implemented_module_bug_denominator": active_115,
+            "implemented_share_of_total_pct": round((active_115 / total_196) * 100.0, 2) if total_196 else 0.0,
+            "weighted_covered_bugs": round(sum_weighted_bugs, 2),
+            "global_weighted_coverage_of_196_pct": round((sum_weighted_bugs / total_196) * 100.0, 2) if total_196 else 0.0,
+            "unimplemented_modules": unimplemented,
+        },
+    }

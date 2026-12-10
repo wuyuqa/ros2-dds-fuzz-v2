@@ -30,6 +30,12 @@ from r2f.modules.s5.runner import (
     is_s5_replay_report,
     replay_s5_capsule,
 )
+from r2f.modules.s8.runner import (
+    audit_s8_replay,
+    is_s8_capsule,
+    is_s8_replay_report,
+    replay_s8_capsule,
+)
 
 
 def main(argv=None):
@@ -56,6 +62,8 @@ def main(argv=None):
             result = audit_s3_replay(args.verify)
         elif is_s5_replay_report(args.verify):
             result = audit_s5_replay(args.verify)
+        elif is_s8_replay_report(args.verify):
+            result = audit_s8_replay(args.verify)
         else:
             result = audit_replay(args.verify)
         code = 0 if result['valid'] else 2
@@ -69,6 +77,8 @@ def main(argv=None):
                 result = replay_s3_capsule(args.capsule, output_dir=args.output, domain_id=args.domain)
             elif is_s5_capsule(args.capsule):
                 result = replay_s5_capsule(args.capsule, output_dir=args.output, domain_id=args.domain)
+            elif is_s8_capsule(args.capsule):
+                result = replay_s8_capsule(args.capsule, output_dir=args.output, domain_id=args.domain)
             else:
                 result = replay_cell(args.capsule, output_dir=args.output, domain_id=args.domain,
                                      runtime_boundary=args.runtime_boundary or 'host',

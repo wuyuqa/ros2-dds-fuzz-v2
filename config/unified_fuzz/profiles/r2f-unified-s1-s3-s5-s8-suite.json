@@ -1,0 +1,36 @@
+{
+  "schema_version": "r2f.unified-suite-profile/v1",
+  "profile_id": "r2f-unified-s1-s3-s5-s8-suite",
+  "campaign_kind": "exploratory",
+  "allow_dirty_explore": true,
+  "modules": [
+    {
+      "module_id": "s1",
+      "profile_path": "config/s1_fuzz/profiles/s1-discovery-wire-long.json",
+      "max_inputs": 56,
+      "max_seconds": 135.0,
+      "domain_offset": 0
+    },
+    {
+      "module_id": "s3",
+      "profile_path": "config/s3_fuzz/profiles/s3-rtps-delivery-long.json",
+      "max_inputs": 52,
+      "max_seconds": 165.0,
+      "domain_offset": 20
+    },
+    {
+      "module_id": "s5",
+      "profile_path": "config/s5_fuzz/profiles/s5-wire-cdr-turbo.json",
+      "max_inputs": 100,
+      "max_seconds": 90.0,
+      "domain_offset": 40
+    },
+    {
+      "module_id": "s8",
+      "profile_path": "config/s8_fuzz/profiles/s8-lifecycle-long.json",
+      "max_inputs": 50,
+      "max_seconds": 130.0,
+      "domain_offset": 60
+    }
+  ]
+}
