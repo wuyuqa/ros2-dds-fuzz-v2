@@ -18,6 +18,12 @@ from r2f.modules.s1.discovery_fuzz import (
     is_s1_disc_replay_report,
     replay_s1_disc_capsule,
 )
+from r2f.modules.s2.runner import (
+    audit_s2_replay,
+    is_s2_capsule,
+    is_s2_replay_report,
+    replay_s2_capsule,
+)
 from r2f.modules.s3.runner import (
     audit_s3_replay,
     is_s3_capsule,
@@ -70,6 +76,8 @@ def main(argv=None):
             parser.error('--verify cannot be combined with execution arguments')
         if is_s1_disc_replay_report(args.verify):
             result = audit_s1_disc_replay(args.verify)
+        elif is_s2_replay_report(args.verify):
+            result = audit_s2_replay(args.verify)
         elif is_s3_replay_report(args.verify):
             result = audit_s3_replay(args.verify)
         elif is_s4_replay_report(args.verify):
@@ -89,6 +97,8 @@ def main(argv=None):
         try:
             if is_s1_disc_capsule(args.capsule):
                 result = replay_s1_disc_capsule(args.capsule, output_dir=args.output, domain_id=args.domain)
+            elif is_s2_capsule(args.capsule):
+                result = replay_s2_capsule(args.capsule, output_dir=args.output, domain_id=args.domain)
             elif is_s3_capsule(args.capsule):
                 result = replay_s3_capsule(args.capsule, output_dir=args.output, domain_id=args.domain)
             elif is_s4_capsule(args.capsule):

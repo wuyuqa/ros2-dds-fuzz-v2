@@ -596,9 +596,112 @@ S6_FAMILIES: tuple[TaxonomyFamily, ...] = (
     ),
 )
 
+S2_FAMILIES: tuple[TaxonomyFamily, ...] = (
+    TaxonomyFamily(
+        family_id="S2.B3",
+        l0_group="L0_DCPS_API_QOS",
+        l2_module="S2_QOS_POLICY_HISTORY_RESOURCE",
+        title="QoS compatibility/RxO, OwnershipStrength arbitration, History x ResourceLimits consistency & late-joiner retention",
+        historical_bug_count=18,
+        capabilities=(
+            TaxonomyCapability(
+                "S2.B3.rxo_ownership_kind_and_strength_arbitration",
+                "S2.B3",
+                "SEDP PID_OWNERSHIP SHARED vs EXCLUSIVE mismatch rejection & XML EXCLUSIVE multi-writer OwnershipStrength takeover",
+            ),
+            TaxonomyCapability(
+                "S2.B3.rxo_partition_wildcard_fnmatch_isolation",
+                "S2.B3",
+                "SEDP PID_PARTITION (0x0029) exact, non-matching & wildcard fnmatch isolation without spurious IncompatibleQoS",
+            ),
+            TaxonomyCapability(
+                "S2.B3.rxo_destination_order_and_presentation_matrix",
+                "S2.B3",
+                "SEDP PID_DESTINATION_ORDER (BY_SOURCE_TIMESTAMP) & PID_PRESENTATION (GROUP/coherent/ordered) RxO enforcement",
+            ),
+            TaxonomyCapability(
+                "S2.B3.rxo_latency_budget_lifespan_time_filter_bounds",
+                "S2.B3",
+                "SEDP PID_LATENCY_BUDGET, PID_LIFESPAN & PID_TIME_BASED_FILTER RxO and negative/extreme Duration_t bounds",
+            ),
+            TaxonomyCapability(
+                "S2.B3.history_and_resource_limits_consistency_guard",
+                "S2.B3",
+                "Public XML/API History x ResourceLimits consistency validation (max_samples < depth, max_samples_per_instance < depth, depth=0)",
+            ),
+            TaxonomyCapability(
+                "S2.B3.keep_last_vs_max_samples_retention_window",
+                "S2.B3",
+                "KEEP_LAST(depth=K) with bounded ResourceLimits burst overwrite verifying exact tail K sample retention",
+            ),
+            TaxonomyCapability(
+                "S2.B3.keep_all_resource_limit_saturation_recovery",
+                "S2.B3",
+                "KEEP_ALL + RELIABLE tight max_samples saturation, drain consumption & post-saturation recovery",
+            ),
+            TaxonomyCapability(
+                "S2.B3.transient_local_durability_late_joiner_depth",
+                "S2.B3",
+                "TRANSIENT_LOCAL + PID_DURABILITY_SERVICE late-joiner exact depth retention count after multi-round overwrite",
+            ),
+            TaxonomyCapability(
+                "S2.B3.xml_qos_profile_default_and_topic_override_merge",
+                "S2.B3",
+                "Public XML (RMW_FASTRTPS_USE_QOS_FROM_XML / CYCLONEDDS_URI) default and topic-specific QoS profile merge",
+            ),
+            TaxonomyCapability(
+                "S2.B3.cft_expression_parameter_count_resource_limit",
+                "S2.B3",
+                "ContentFilteredTopic >100 expression parameters (%0..%104) resource limit across SEDP wire and API",
+            ),
+            TaxonomyCapability(
+                "S2.B3.sedp_malformed_qos_pid_length_and_enum_domain",
+                "S2.B3",
+                "Out-of-domain enum discriminators & truncated lengths in SEDP PID_HISTORY (0x0040) & PID_RESOURCE_LIMITS (0x0041)",
+            ),
+            TaxonomyCapability(
+                "S2.B3.cross_rmw_qos_compatibility_and_late_join_interop",
+                "S2.B3",
+                "Fast DDS <-> Cyclone DDS cross-RMW TRANSIENT_LOCAL depth retention & incompatible-QoS negotiation conformance",
+            ),
+            TaxonomyCapability(
+                "S2.B3.offline_language_binding_qos_packaging_repr",
+                "S2.B3",
+                "Standalone Fast-DDS-python SWIG header split & cyclonedds-python __repr__ formatting (out of ROS 2 runtime blackbox scope)",
+                blackbox_public=False,
+            ),
+        ),
+    ),
+    TaxonomyFamily(
+        family_id="S2.B4",
+        l0_group="L0_DCPS_API_QOS",
+        l2_module="S2_QOS_POLICY_HISTORY_RESOURCE",
+        title="Keyed-instance (PID_KEY_HASH) capacity bounds, WITH_KEY/NO_KEY matching & extreme QoS allocation OOM guard",
+        historical_bug_count=1,
+        capabilities=(
+            TaxonomyCapability(
+                "S2.B4.wire_keyed_instance_flood_max_instances_bound",
+                "S2.B4",
+                "External 2,048 unique PID_KEY_HASH (0x0070) instance flood against default & XML max_instances bounded reader",
+            ),
+            TaxonomyCapability(
+                "S2.B4.keyed_vs_nokey_entity_kind_mismatch_guard",
+                "S2.B4",
+                "External WRITER_WITH_KEY (0x02) / READER_WITH_KEY (0x07) vs NO_KEY matching & key-only dispose/unregister storm",
+            ),
+            TaxonomyCapability(
+                "S2.B4.extreme_qos_depth_allocation_oom_guard",
+                "S2.B4",
+                "Extreme History(depth) and wire PID_RESOURCE_LIMITS=0x7FFFFFFF pre-allocation OOM guard",
+            ),
+        ),
+    ),
+)
+
 TAXONOMY_BY_MODULE: dict[str, tuple[TaxonomyFamily, ...]] = {
     "s5": S5_FAMILIES,
     "s1": S1_FAMILIES,
+    "s2": S2_FAMILIES,
     "s3": S3_FAMILIES,
     "s4": S4_FAMILIES,
     "s6": S6_FAMILIES,
@@ -613,11 +716,15 @@ ALL_DDS_THREE_L2_BUG_COUNTS: dict[str, int] = {
     "s3": 20,  # S3_RTPS_DELIVERY_TEMPORAL
     "s2": 19,  # S2_QOS_POLICY_HISTORY_RESOURCE
     "s1": 15,  # S1_DISCOVERY_MATCHING_GRAPH
+    "s7": 7,   # S7_SECURITY_POLICY_CRYPTO (out of scope per functional design doc)
+}
+OUT_OF_SCOPE_MODULES: dict[str, int] = {
     "s7": 7,   # S7_SECURITY_POLICY_CRYPTO
 }
 ACTIVE_FOUR_MODULES: tuple[str, ...] = ("s1", "s3", "s5", "s8")
 ACTIVE_FIVE_MODULES: tuple[str, ...] = ("s1", "s3", "s4", "s5", "s8")
-ACTIVE_IMPLEMENTED_MODULES: tuple[str, ...] = ("s1", "s3", "s4", "s5", "s6", "s8")
+ACTIVE_SIX_MODULES: tuple[str, ...] = ("s1", "s3", "s4", "s5", "s6", "s8")
+ACTIVE_IMPLEMENTED_MODULES: tuple[str, ...] = ("s1", "s2", "s3", "s4", "s5", "s6", "s8")
 
 
 def list_capabilities(module_id: str) -> dict[str, TaxonomyCapability]:
@@ -726,12 +833,16 @@ def compute_global_taxonomy_rollup(
     *,
     scope: str = "executed",
 ) -> dict[str, Any]:
-    """Compute unified active-module (4-mod 115, 5-mod 147, 6-mod 170) and full 8-module DDS_three (196) rollup."""
+    """Compute unified active-module (4/5/6/7-mod up to 189) and unshrunk full 8-module DDS_three (196) rollup."""
     total_196 = sum(ALL_DDS_THREE_L2_BUG_COUNTS.values())
+    non_sec_189 = total_196 - sum(OUT_OF_SCOPE_MODULES.values())
+    has_s2 = "s2" in module_reports
     has_s6 = "s6" in module_reports
     has_s4 = "s4" in module_reports
-    if has_s6:
+    if has_s2:
         impl_modules = ACTIVE_IMPLEMENTED_MODULES
+    elif has_s6:
+        impl_modules = ACTIVE_SIX_MODULES
     elif has_s4:
         impl_modules = ACTIVE_FIVE_MODULES
     else:
@@ -782,8 +893,12 @@ def compute_global_taxonomy_rollup(
 
     mods_4, sum_4 = _summarize(ACTIVE_FOUR_MODULES)
     mods_5, sum_5 = _summarize(ACTIVE_FIVE_MODULES)
-    mods_6, sum_6 = _summarize(ACTIVE_IMPLEMENTED_MODULES)
-    if has_s6:
+    mods_6, sum_6 = _summarize(ACTIVE_SIX_MODULES)
+    mods_7, sum_7 = _summarize(ACTIVE_IMPLEMENTED_MODULES)
+    if has_s2:
+        active_mods = mods_7
+        active_sum = sum_7
+    elif has_s6:
         active_mods = mods_6
         active_sum = sum_6
     elif has_s4:
@@ -798,6 +913,7 @@ def compute_global_taxonomy_rollup(
         sum_4["weighted_covered_bugs"],
         sum_5["weighted_covered_bugs"],
         sum_6["weighted_covered_bugs"],
+        sum_7["weighted_covered_bugs"],
     )
     unimplemented = {
         mid: cnt
@@ -813,12 +929,17 @@ def compute_global_taxonomy_rollup(
         "active_4module_summary": sum_4,
         "active_5module_summary": sum_5,
         "active_6module_summary": sum_6,
+        "active_7module_summary": sum_7,
         "full_dds_three_8module_summary": {
             "total_historical_bug_denominator": total_196,
+            "non_security_in_scope_bug_denominator": non_sec_189,
+            "out_of_scope_modules": dict(OUT_OF_SCOPE_MODULES),
             "implemented_module_bug_denominator": impl_denom,
             "implemented_share_of_total_pct": round((impl_denom / total_196) * 100.0, 2),
+            "implemented_share_of_non_security_189_pct": round((impl_denom / non_sec_189) * 100.0, 2) if non_sec_189 else 0.0,
             "weighted_covered_bugs": best_weighted_bugs,
             "global_weighted_coverage_of_196_pct": round((best_weighted_bugs / total_196) * 100.0, 2) if total_196 else 0.0,
+            "non_security_weighted_coverage_of_189_pct": round((best_weighted_bugs / non_sec_189) * 100.0, 2) if non_sec_189 else 0.0,
             "unimplemented_modules": unimplemented,
         },
     }

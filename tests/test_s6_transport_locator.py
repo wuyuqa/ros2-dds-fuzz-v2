@@ -15,6 +15,7 @@ import pytest
 from r2f.core.registry import Registry
 from r2f.core.taxonomy import (
     ACTIVE_IMPLEMENTED_MODULES,
+    ACTIVE_SIX_MODULES,
     ALL_DDS_THREE_L2_BUG_COUNTS,
     compute_global_taxonomy_rollup,
     compute_taxonomy_coverage,
@@ -143,8 +144,9 @@ def test_s6_registry_coexistence_8824_taxonomy_and_6mod_170_rollup():
     s6_mod = register_s6(reg)
     register_s8(reg)
     assert s6_mod.id == "s6"
-    assert set(ACTIVE_IMPLEMENTED_MODULES) == {"s1", "s3", "s4", "s5", "s6", "s8"}
-    assert sum(ALL_DDS_THREE_L2_BUG_COUNTS[m] for m in ACTIVE_IMPLEMENTED_MODULES) == 170
+    assert set(ACTIVE_SIX_MODULES) == {"s1", "s3", "s4", "s5", "s6", "s8"}
+    assert "s6" in ACTIVE_IMPLEMENTED_MODULES
+    assert sum(ALL_DDS_THREE_L2_BUG_COUNTS[m] for m in ACTIVE_SIX_MODULES) == 170
     assert sum(ALL_DDS_THREE_L2_BUG_COUNTS.values()) == 196
 
     all_s6_caps = list_capabilities("s6")
@@ -170,7 +172,7 @@ def test_s6_registry_coexistence_8824_taxonomy_and_6mod_170_rollup():
             m,
             {cid for cid, cap in list_capabilities(m).items() if cap.blackbox_public},
         )
-        for m in ACTIVE_IMPLEMENTED_MODULES
+        for m in ACTIVE_SIX_MODULES
     }
     rollup = compute_global_taxonomy_rollup(mod_reports)
     s6_sum = rollup["active_6module_summary"]
