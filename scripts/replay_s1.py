@@ -24,6 +24,12 @@ from r2f.modules.s3.runner import (
     is_s3_replay_report,
     replay_s3_capsule,
 )
+from r2f.modules.s4.runner import (
+    audit_s4_replay,
+    is_s4_capsule,
+    is_s4_replay_report,
+    replay_s4_capsule,
+)
 from r2f.modules.s5.runner import (
     audit_s5_replay,
     is_s5_capsule,
@@ -60,6 +66,8 @@ def main(argv=None):
             result = audit_s1_disc_replay(args.verify)
         elif is_s3_replay_report(args.verify):
             result = audit_s3_replay(args.verify)
+        elif is_s4_replay_report(args.verify):
+            result = audit_s4_replay(args.verify)
         elif is_s5_replay_report(args.verify):
             result = audit_s5_replay(args.verify)
         elif is_s8_replay_report(args.verify):
@@ -75,6 +83,8 @@ def main(argv=None):
                 result = replay_s1_disc_capsule(args.capsule, output_dir=args.output, domain_id=args.domain)
             elif is_s3_capsule(args.capsule):
                 result = replay_s3_capsule(args.capsule, output_dir=args.output, domain_id=args.domain)
+            elif is_s4_capsule(args.capsule):
+                result = replay_s4_capsule(args.capsule, output_dir=args.output, domain_id=args.domain)
             elif is_s5_capsule(args.capsule):
                 result = replay_s5_capsule(args.capsule, output_dir=args.output, domain_id=args.domain)
             elif is_s8_capsule(args.capsule):

@@ -28,6 +28,7 @@ pythonpath = ["src", "tests"]
 markers = [
     "s1_fast: fast S1 blackbox closure unit tests (< 5s)",
     "s3: S3 RTPS delivery/temporal fuzz module unit tests (< 5s)",
+    "s4: S4 XTypes type schema/discovery/introspection fuzz module unit tests (< 5s)",
     "s5: S5 wire CDR/RTPS fuzz module unit tests (< 5s)",
     "s8: S8 entity lifecycle/callback/service/action fuzz module unit tests (< 5s)",
     "legacy_audit: historical S1 contract and audit test suite",

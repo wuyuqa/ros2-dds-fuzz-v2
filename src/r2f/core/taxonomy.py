@@ -332,10 +332,140 @@ S8_FAMILIES: tuple[TaxonomyFamily, ...] = (
     ),
 )
 
+S4_FAMILIES: tuple[TaxonomyFamily, ...] = (
+    TaxonomyFamily(
+        family_id="S4.B1",
+        l0_group="L0_XTYPES_DATA_REPRESENTATION",
+        l2_module="S4_TYPE_SCHEMA_XTYPES",
+        title="IDL/schema parser & runtime TypeSource/typedef structural bounds",
+        historical_bug_count=4,
+        capabilities=(
+            TaxonomyCapability(
+                "S4.B1.offline_idl_codegen_cli",
+                "S4.B1",
+                "Offline compile-time IDL code generator CLI syntax/include handling (out of network blackbox scope)",
+                blackbox_public=False,
+            ),
+            TaxonomyCapability(
+                "S4.B1.runtime_type_source_schema_bounds",
+                "S4.B1",
+                "Runtime TypeObject/TypeDescription module scope, nested type name & typedef/map descriptor bounds",
+            ),
+        ),
+    ),
+    TaxonomyFamily(
+        family_id="S4.B2",
+        l0_group="L0_XTYPES_DATA_REPRESENTATION",
+        l2_module="S4_TYPE_SCHEMA_XTYPES",
+        title="TypeObject, TypeInformation, builtin TypeLookup & ROS 2 RIHS01 TypeHash discovery",
+        historical_bug_count=10,
+        capabilities=(
+            TaxonomyCapability(
+                "S4.B2.sedp_type_information_corrupt",
+                "S4.B2",
+                "SEDP PID_TYPE_INFORMATION (0x0075) EquivalenceKind, hash length & dependent_typeid_count bounds",
+            ),
+            TaxonomyCapability(
+                "S4.B2.sedp_type_object_zlib_and_kind",
+                "S4.B2",
+                "SEDP PID_TYPE_OBJECT (0x0072) compressed/raw TypeObject header, TypeFlag & discriminator bounds",
+            ),
+            TaxonomyCapability(
+                "S4.B2.typelookup_builtin_request_reply",
+                "S4.B2",
+                "RTPS builtin TypeLookup (0x000300c3/0x000301c3) malformed/cyclic getTypes & getTypeDependencies",
+            ),
+            TaxonomyCapability(
+                "S4.B2.ros2_rihs01_type_hash_tamper",
+                "S4.B2",
+                "SEDP PID_USER_DATA RIHS01_ typehash version, hex length, non-UTF8 & graph topic_type_hash projection",
+            ),
+            TaxonomyCapability(
+                "S4.B2.type_name_hash_mismatch_coercion",
+                "S4.B2",
+                "Same PID_TYPE_NAME with conflicting RIHS01_ hash or TypeObject/TypeInformation matching enforcement",
+            ),
+        ),
+    ),
+    TaxonomyFamily(
+        family_id="S4.B3",
+        l0_group="L0_XTYPES_DATA_REPRESENTATION",
+        l2_module="S4_TYPE_SCHEMA_XTYPES",
+        title="Cross-implementation XTypes compatibility, DataRepresentation & TypeConsistency negotiation",
+        historical_bug_count=5,
+        capabilities=(
+            TaxonomyCapability(
+                "S4.B3.data_representation_xcdr1_xcdr2_mismatch",
+                "S4.B3",
+                "SEDP PID_DATA_REPRESENTATION (0x0073) empty, XML-only, XCDR2-only & unknown representation matching",
+            ),
+            TaxonomyCapability(
+                "S4.B3.type_consistency_enforcement_flags",
+                "S4.B3",
+                "SEDP PID_TYPE_CONSISTENCY_ENFORCEMENT (0x0074) kind enum & force_type_validation/widening flags",
+            ),
+            TaxonomyCapability(
+                "S4.B3.cross_rmw_complex_schema_interop",
+                "S4.B3",
+                "Fast DDS <-> Cyclone DDS complex nested/variant schema (ParameterValue/TypeDescription) interop",
+            ),
+        ),
+    ),
+    TaxonomyFamily(
+        family_id="S4.B4",
+        l0_group="L0_XTYPES_DATA_REPRESENTATION",
+        l2_module="S4_TYPE_SCHEMA_XTYPES",
+        title="XTypes schema evolution rules: EMHEADER must_understand, mutable members, enum/union & cycles",
+        historical_bug_count=9,
+        capabilities=(
+            TaxonomyCapability(
+                "S4.B4.xcdr2_emheader_must_understand_unknown_member",
+                "S4.B4",
+                "Native XTypes PL_CDR2 EMHEADER1 M=1 (must_understand) unknown MemberId & invalid LC length codes",
+            ),
+            TaxonomyCapability(
+                "S4.B4.xcdr2_mutable_member_omit_dup_reorder",
+                "S4.B4",
+                "Native XTypes mutable structure member omission, duplicate MemberId & out-of-order fields",
+            ),
+            TaxonomyCapability(
+                "S4.B4.enum_and_discriminator_out_of_domain",
+                "S4.B4",
+                "Out-of-domain XTypes TypeKind/EquivalenceKind/TypeConsistencyKind enums & union discriminator mismatch",
+            ),
+            TaxonomyCapability(
+                "S4.B4.recursive_or_cyclic_type_description_msg",
+                "S4.B4",
+                "Self-referential cyclic TypeIdentifier dependencies & contradictory FieldType capacity schemas",
+            ),
+        ),
+    ),
+    TaxonomyFamily(
+        family_id="S4.B5",
+        l0_group="L0_XTYPES_DATA_REPRESENTATION",
+        l2_module="S4_TYPE_SCHEMA_XTYPES",
+        title="ROS 2 Jazzy TypeDescriptionService introspection & concurrent type registry access",
+        historical_bug_count=4,
+        capabilities=(
+            TaxonomyCapability(
+                "S4.B5.get_type_description_malformed_hash_probe",
+                "S4.B5",
+                "External /get_type_description service empty, RIHS00_/RIHS99_, oversized, NUL & valid source queries",
+            ),
+            TaxonomyCapability(
+                "S4.B5.get_type_description_concurrent_entity_churn",
+                "S4.B5",
+                "Concurrent external /get_type_description bursts during dynamic multi-type endpoint churn",
+            ),
+        ),
+    ),
+)
+
 TAXONOMY_BY_MODULE: dict[str, tuple[TaxonomyFamily, ...]] = {
     "s5": S5_FAMILIES,
     "s1": S1_FAMILIES,
     "s3": S3_FAMILIES,
+    "s4": S4_FAMILIES,
     "s8": S8_FAMILIES,
 }
 
@@ -350,6 +480,7 @@ ALL_DDS_THREE_L2_BUG_COUNTS: dict[str, int] = {
     "s7": 7,   # S7_SECURITY_POLICY_CRYPTO
 }
 ACTIVE_FOUR_MODULES: tuple[str, ...] = ("s1", "s3", "s5", "s8")
+ACTIVE_IMPLEMENTED_MODULES: tuple[str, ...] = ("s1", "s3", "s4", "s5", "s8")
 
 
 def list_capabilities(module_id: str) -> dict[str, TaxonomyCapability]:
@@ -458,72 +589,81 @@ def compute_global_taxonomy_rollup(
     *,
     scope: str = "executed",
 ) -> dict[str, Any]:
-    """Compute unified 4-module (115 bugs) and full 8-module DDS_three (196 bugs) rollup."""
+    """Compute unified active-module (4-module 115 & 5-module 147) and full 8-module DDS_three (196) rollup."""
     total_196 = sum(ALL_DDS_THREE_L2_BUG_COUNTS.values())
-    active_115 = sum(ALL_DDS_THREE_L2_BUG_COUNTS[m] for m in ACTIVE_FOUR_MODULES)
+    has_s4 = "s4" in module_reports
+    impl_modules = ACTIVE_IMPLEMENTED_MODULES if has_s4 else ACTIVE_FOUR_MODULES
 
-    active_modules: dict[str, dict[str, Any]] = {}
-    sum_weighted_bugs = 0.0
-    sum_total_caps = 0
-    sum_covered_caps = 0
-
-    for mid in ACTIVE_FOUR_MODULES:
-        bug_count = ALL_DDS_THREE_L2_BUG_COUNTS[mid]
-        total_caps = len(list_capabilities(mid))
-        rep = module_reports.get(mid)
-        if rep is not None:
-            cov_caps = int(rep.get("covered_capabilities", 0))
-            cap_pct = float(rep.get("capability_coverage_pct", 0.0))
-            w_pct = float(rep.get("weighted_coverage_pct", 0.0))
-        else:
-            cov_caps = 0
-            cap_pct = 0.0
-            w_pct = 0.0
-        w_bugs = round(bug_count * (w_pct / 100.0), 4)
-        sum_weighted_bugs += w_bugs
-        sum_total_caps += total_caps
-        sum_covered_caps += cov_caps
-        active_modules[mid] = {
-            "module_id": mid,
-            "l2_module": TAXONOMY_BY_MODULE[mid][0].l2_module,
-            "historical_bug_count": bug_count,
-            "total_capabilities": total_caps,
-            "covered_capabilities": cov_caps,
-            "capability_coverage_pct": round(cap_pct, 2),
-            "weighted_coverage_pct": round(w_pct, 2),
-            "weighted_covered_bugs": round(w_bugs, 2),
+    def _summarize(mod_tuple: tuple[str, ...]) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+        denom = sum(ALL_DDS_THREE_L2_BUG_COUNTS[m] for m in mod_tuple)
+        per_mod: dict[str, dict[str, Any]] = {}
+        w_sum = 0.0
+        t_caps = 0
+        c_caps = 0
+        for mid in mod_tuple:
+            bug_count = ALL_DDS_THREE_L2_BUG_COUNTS[mid]
+            tot_c = len(list_capabilities(mid))
+            rep = module_reports.get(mid)
+            cov_c = int(rep.get("covered_capabilities", 0)) if rep is not None else 0
+            cap_p = float(rep.get("capability_coverage_pct", 0.0)) if rep is not None else 0.0
+            w_p = float(rep.get("weighted_coverage_pct", 0.0)) if rep is not None else 0.0
+            wb = round(bug_count * (w_p / 100.0), 4)
+            w_sum += wb
+            t_caps += tot_c
+            c_caps += cov_c
+            per_mod[mid] = {
+                "module_id": mid,
+                "l2_module": TAXONOMY_BY_MODULE[mid][0].l2_module,
+                "historical_bug_count": bug_count,
+                "total_capabilities": tot_c,
+                "covered_capabilities": cov_c,
+                "capability_coverage_pct": round(cap_p, 2),
+                "weighted_coverage_pct": round(w_p, 2),
+                "weighted_covered_bugs": round(wb, 2),
+            }
+        summary = {
+            "module_ids": list(mod_tuple),
+            "historical_bug_denominator": denom,
+            "weighted_covered_bugs": round(w_sum, 2),
+            "weighted_coverage_pct": round((w_sum / denom) * 100.0, 2) if denom else 0.0,
+            "total_capabilities": t_caps,
+            "covered_capabilities": c_caps,
+            "capability_coverage_pct": round((c_caps / t_caps) * 100.0, 2) if t_caps else 0.0,
+            "all_modules_at_least_80_pct": all(
+                per_mod[m]["capability_coverage_pct"] >= 80.0
+                and per_mod[m]["weighted_coverage_pct"] >= 80.0
+                for m in mod_tuple
+            ),
         }
+        return per_mod, summary
+
+    mods_4, sum_4 = _summarize(ACTIVE_FOUR_MODULES)
+    mods_5, sum_5 = _summarize(ACTIVE_IMPLEMENTED_MODULES)
+    active_mods = mods_5 if has_s4 else mods_4
+    impl_denom = sum(ALL_DDS_THREE_L2_BUG_COUNTS[m] for m in ACTIVE_IMPLEMENTED_MODULES)
+    best_weighted_bugs = sum_5["weighted_covered_bugs"]
 
     unimplemented = {
         mid: cnt
         for mid, cnt in ALL_DDS_THREE_L2_BUG_COUNTS.items()
-        if mid not in ACTIVE_FOUR_MODULES
+        if mid not in ACTIVE_IMPLEMENTED_MODULES
     }
 
     return {
         "schema": "r2f.global-taxonomy-rollup/v1",
         "scope": scope,
-        "active_module_ids": list(ACTIVE_FOUR_MODULES),
-        "active_modules": active_modules,
-        "active_4module_summary": {
-            "historical_bug_denominator": active_115,
-            "weighted_covered_bugs": round(sum_weighted_bugs, 2),
-            "weighted_coverage_pct": round((sum_weighted_bugs / active_115) * 100.0, 2) if active_115 else 0.0,
-            "total_capabilities": sum_total_caps,
-            "covered_capabilities": sum_covered_caps,
-            "capability_coverage_pct": round((sum_covered_caps / sum_total_caps) * 100.0, 2) if sum_total_caps else 0.0,
-            "all_modules_at_least_80_pct": all(
-                active_modules[m]["capability_coverage_pct"] >= 80.0
-                and active_modules[m]["weighted_coverage_pct"] >= 80.0
-                for m in ACTIVE_FOUR_MODULES
-            ),
-        },
+        "active_module_ids": list(impl_modules),
+        "active_modules": active_mods,
+        "active_4module_summary": sum_4,
+        "active_5module_summary": sum_5,
         "full_dds_three_8module_summary": {
             "total_historical_bug_denominator": total_196,
-            "implemented_module_bug_denominator": active_115,
-            "implemented_share_of_total_pct": round((active_115 / total_196) * 100.0, 2) if total_196 else 0.0,
-            "weighted_covered_bugs": round(sum_weighted_bugs, 2),
-            "global_weighted_coverage_of_196_pct": round((sum_weighted_bugs / total_196) * 100.0, 2) if total_196 else 0.0,
-            "unimplemented_modules": unimplemented,
+            "implemented_module_bug_denominator": impl_denom if has_s4 else sum_4["historical_bug_denominator"],
+            "implemented_share_of_total_pct": round(((impl_denom if has_s4 else sum_4["historical_bug_denominator"]) / total_196) * 100.0, 2),
+            "weighted_covered_bugs": best_weighted_bugs,
+            "global_weighted_coverage_of_196_pct": round((best_weighted_bugs / total_196) * 100.0, 2) if total_196 else 0.0,
+            "unimplemented_modules": unimplemented if has_s4 else {
+                mid: cnt for mid, cnt in ALL_DDS_THREE_L2_BUG_COUNTS.items() if mid not in ACTIVE_FOUR_MODULES
+            },
         },
     }
