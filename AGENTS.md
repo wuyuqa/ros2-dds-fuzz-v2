@@ -1,28 +1,27 @@
-# Agent 协作约定
+# Agent 协作约定（`ros2-dds-fuzz-v2` / `r2f`）
 
-适用于本仓库及其派遣 worktree。新上下文先读 [当前 S1 接续入口](docs/s1-current.md)，从中确定有效规格、集成 source、活动交付与下一步；只按任务触发读取历史，不以旧文中的“当前”接管工作。
+适用于本仓库及其 worktree。新上下文先读 [README.md](README.md)、[架构文档](docs/architecture.md) 与 [工程决策合同](docs/decisions.md)。
 
-## 范围与来源
+## 1. 定位与攻击面纪律
 
-- 用户最新指令与已确认的 #6 完整 S1 规格优先。历史 MAIN-only／公共 API 正常互操作边界已被覆盖；工程安排注明来源，不冒充用户原话。具体任务仍受当轮写集与运行授权约束。
-- 沿用统一 registry/runner、canonical `execution_stage`、嵌套 mutation receipt 及既有 candidate/report；`plan()`、离线 capsule 与合成控制不产生真实执行证据。
-- required 固定四 target/revision0/72；blocked 不缩分母。完整 S1 功能、可靠运行与 2–3 个经用户确认且根因独立的新发现分别验收；零候选可推进阶段，不能宣称整体完成。
+- **100% 纯外部/公开黑盒主干**：工具针对未修改、未插装的 ROS 2 Jazzy 官方发行版（`rmw_fastrtps_cpp` / Fast DDS、`rmw_cyclonedds_cpp` / Cyclone DDS）运行，入口限定为公开网络报文（UDP/RTPS/SPDP/SEDP/TypeLookup）、公开 ROS 2 API / 服务 / 环境变量 / XML QoS Profile 及隔离网络拓扑。
+- **两阶段探索与迁移**：前期探索阶段如临时借助隔离私有资源/本地辅助探针定位边界，必须验证能否迁移为纯外部黑盒触发器，并在收口前彻底清除所有临时探索脚本（`scratch/` 清零），严禁让工具回退为过度防御或臃肿的插装测试堆砌。
+- **只读基线保护**：`/home/wuyuqa/ros2-dds-fuzz`（若存在）与仓库根目录的用户原始参考文档、数据表（`.xlsx`）严格只读，未经明确授权不得修改或删除。
 
-## 写集与权限
+## 2. 证据、门控与分母诚信
 
-- MAIN 统一协调 owner、共享接口与写集；文档 owner 独占 `docs/**`、`README.md`、`AGENTS.md`，其他 owner 改文档前协调。先检查目标文件与 status，保留所有未提交内容；不 reset/clean 或覆盖他人修改。
-- 只执行本次派遣；不继承旧 owner、模型声明、commit GO 或 live GO。禁止擅自派 agent；模型与实际调用一致。
-- 提交需当轮明确 GO；仅显式 staging 指定路径，排除 results，禁止 `git add -A`。获准使用自动化身份时仅单次 `git -c user.name='Codex Agent' -c user.email='codex-agent@localhost' commit`，不修改 user 配置。
-- 文档 owner 不启动 ROS/campaign。代码/离线检查通过不授 live 资格。真实运行由 MAIN 安排唯一 owner，核对 registry/domain/state locks、owner payload、RTPS 端口块、进程身份、ROS/RMW/source/HEAD/revision 和环境 manifest；冲突或无法确认时 `domain_conflict` abort，不强抢锁。
-- 运行中固定 source/HEAD/revision；变化即 abort。source_frozen 要求行为文件已跟踪且与 HEAD 一致；最终 source 改变后重跑相关矩阵，旧 seal 不迁移。锁保持至整个运行子树清理确认。
-- `/home/wuyuqa/ros2-dds-fuzz` 与四份参考材料只读；不复制旧未提交代码/旧 seal，不改锁、owner、配置、产物或停止旧 campaign。插装须独立 build/binary/manifest/process provenance；black-box 不加载插装 override。
+- **规划不充执行**：`--execute` 关闭时的 `plan()` 预演或离线单元测试不产生真实执行覆盖或真实漏洞证据。
+- **前置门控零容忍**：所有模块执行必须校验 `PreconditionReport`；前置条件未满足一律判 `inconclusive` 且 `candidate_eligible = False`，严禁将超时、启动失败、未命中注入或环境抖动充作 SUT 候选。
+- **独立根因与异域复核**：跨 RMW 同源缺陷或同根因多变体按“1 个独立根因 = 1 个正式缺陷”保守归并；候选必须具备确定性 `capsule.json` 并通过全新 `ROS_DOMAIN_ID` 下的 `scripts/replay_s1.py` 与 `scripts/replay_s1.py --verify`（`valid: true, fresh_domain: true`）复核。
+- **双口径不缩分母**：统计全库覆盖率时，始终并行保留未缩减的 `DDS_three` **`196`** 总分母与非 Security **`189`** 范围分母（显式标注 `S7_SECURITY_POLICY_CRYPTO` 7 条为非目标范围、4 项 `blackbox_public=False` 为非公开黑盒项）。
 
-## 证据与按需阅读
+## 3. 隔离运行与宿主机卫生
 
-- 保留 before/after、requires、身份/generation、RMW/repeat、raw path/hash、确定性输入身份、执行 metadata、rule/verdict 与失败。control、工具错、mutation ineffective、观察缺口均不能充自然 candidate；残留 forbidden 优先，不放宽 gate 填空。
-- 候选保留 provenance、归因、raw identity 与 replay attempt/具名 non_replayable；负控不授 SUT 资格，后续 pass 不删除原失败。用户最终确认与独立根因计数不可由 agent 代授。
-- 修改 target/carrier/oracle/replay 前：读 [决策合同](docs/decisions.md) 与 [验收要求](docs/acceptance.md) 的相关条目（D002–D015 等），核查 input/source/revision 身份和原始 chronology；历史实现状态不是当前通过证明。
-- 查原规格时读 [任务书原文](docs/taskbook.md)；查成熟差距时读 [验收账](docs/s1-acceptance-ledger.md)；需用户决定的范围/约束变化登记 [open-items](docs/open-items.md)，日常工程问题由 MAIN 裁决。未知先检查，记录证据后才判具名阻塞。
-- 测试、每票代码审查和最终集成审查按 [当前入口](docs/s1-current.md#检查与审查) 执行。交付注明改动、检查/未运行项、source/target/revision、RMW/domain/run_id（如有）、receipt/raw/replay/candidate、abort/escalation 与成熟分母影响；未知如实保留。
+- 所有真实 ROS 2 / DDS 用例必须在 `unshare -Urn`（涉及共享内存或跨命名空间拓扑时为 `unshare -Urnm` + 私有 `tmpfs /dev/shm`）隔离环境内执行，启动子进程组并在结束时完整回收整棵进程树。
+- 每次真实运行前后须核验：无残留 ROS/DDS 后台进程、宿主机 `/dev/shm` 条目数零净增长、非异常用例由 `ArtifactDiet` 裁剪以防磁盘膨胀。
 
-修改前完整约定（含历史进展）见 [逐字节归档](docs/history/issue26-before-2026-11-23/INDEX.md)。历史仅按需读取，当前状态只更新接续入口，避免追加平行状态史。
+## 4. 写集、测试与 Git 提交规范
+
+- 修改代码或文档前先检查 `git status`，不执行 `git reset`、`git clean` 或覆盖未授权文件；修改 `docs/**`、`README.md`、`AGENTS.md` 需当轮明确范围授权。
+- 快速七模块离线回归单测（`pytest -m "s1_fast or s2 or s3 or s4 or s5 or s6 or s8"`）必须稳定保持绿色且 `< 6s`。
+- 提交需当轮明确授权；仅显式 `git add <指定路径>`，严禁 `git add -A`，始终排除 `results/` 与个人数据文件。自动化提交使用单次 `git -c user.name='Codex Agent' -c user.email='codex-agent@localhost' commit`，不改写全局 git user 配置。

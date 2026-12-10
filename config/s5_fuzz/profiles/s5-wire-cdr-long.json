@@ -1,7 +1,7 @@
 {
   "schema_version": "r2f.s5-fuzz-profile/v1",
   "profile_id": "s5-wire-cdr-long-v1",
-  "description": "Continuous blackbox S5_WIRE_CDR_PAYLOAD long-fuzz profile: Depth-1 full taxonomy BFS (>=92% zero-compile coverage across S5.B1-S5.B5, 10 built-in Jazzy message types, cross-RMW round-trip & frag-pool burst) seamlessly transitioning into Depth-2+ 3-layer compositional evolution.",
+  "description": "Continuous blackbox S5_WIRE_CDR_PAYLOAD long-fuzz profile: Depth-1 full taxonomy BFS (>=92% zero-compile coverage across S5.B1-S5.B5, 10 built-in Jazzy message types, cross-RMW round-trip & frag-pool burst) seamlessly transitioning into Depth-2+ persistent-turbo 3-layer compositional evolution.",
   "rmws": [
     "rmw_fastrtps_cpp",
     "rmw_cyclonedds_cpp"
@@ -9,7 +9,19 @@
   "reliabilities": [
     "reliable"
   ],
+  "skip_depth1": false,
   "continuous_evolution": true,
+  "persistent_turbo": true,
+  "turbo_batch_size": 10,
+  "turbo_msg_types": [
+    "ParameterEvent",
+    "DiagnosticArray",
+    "ParameterDescriptor",
+    "SolidPrimitive",
+    "NodeEntitiesInfo",
+    "FieldType",
+    "UInt8MultiArray"
+  ],
   "artifact_diet": true,
   "checkpoint_every": 5,
   "budget": {

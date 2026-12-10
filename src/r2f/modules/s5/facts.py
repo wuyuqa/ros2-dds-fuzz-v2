@@ -208,6 +208,7 @@ class S5FactProducer:
             "reliability": record.get("reliability"),
             "expect_invalid": bool(record.get("expect_invalid", True)),
             "preconditions": preconditions.to_dict(),
+            "preconditions_passed": bool(preconditions.passed),
             "template_captured": template_captured,
             "injection_performed": injection_performed,
             "injected_packet_count": len(injected_packets),

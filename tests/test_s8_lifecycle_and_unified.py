@@ -320,7 +320,7 @@ def test_unified_4module_suite_offline_planning(tmp_path: Path):
         sys.executable,
         str(REPO_ROOT / "scripts" / "run_fuzz_campaign.py"),
         "--exploratory-profile",
-        str(REPO_ROOT / "config" / "unified_fuzz" / "profiles" / "r2f-unified-s1-s3-s5-s8-suite.json"),
+        str(REPO_ROOT / "config" / "unified_fuzz" / "profiles" / "r2f-unified-7mod-suite.json"),
         "--cycle-id",
         "unified_plan_test",
         "--output-root",

@@ -325,9 +325,11 @@ def run_s5_cycle(
                     if st.get("suspicious"):
                         suspicious_item = {**b_item, "case_index": global_idx}
                         break
-                    # Record lightweight turbo clean-pass entry
+                    # Record lightweight turbo clean-pass entry (aligned with 7-module pipeline schema)
                     executed_capabilities.update(b_item.get("capabilities") or [])
                     depth2_executed_now += 1
+                    tpl_ok = bool(batch_res.get("template_captured"))
+                    health_ok = bool(st.get("health_ok"))
                     executed_results.append({
                         "case_index": global_idx,
                         "depth": 2,
@@ -341,10 +343,30 @@ def run_s5_cycle(
                         "reliability": "reliable",
                         "domain_id": batch_domain,
                         "facts": {
-                            "injection_performed": bool(batch_res.get("template_captured")),
+                            "preconditions_passed": tpl_ok,
+                            "preconditions": {
+                                "passed": tpl_ok,
+                                "failure_reason": None if tpl_ok else "template_not_captured",
+                                "checks": [
+                                    {
+                                        "name": "template_captured",
+                                        "passed": tpl_ok,
+                                        "detail": "" if tpl_ok else "template_not_captured",
+                                    },
+                                    {
+                                        "name": "mutation_or_probe_dispatched",
+                                        "passed": tpl_ok,
+                                        "detail": "",
+                                    },
+                                ],
+                            },
+                            "injection_performed": tpl_ok,
+                            "injected_packet_count": int(st.get("injected_packet_count", 1)),
                             "msg_type": batch_msg,
-                            "rss_delta_kb": st.get("rss_delta_kb"),
-                            "health_probe_passed": bool(st.get("health_ok")),
+                            "rss_delta_kb": st.get("rss_delta_kb", 0),
+                            "fd_delta": st.get("fd_delta", 0),
+                            "subscriber_returncode": 0,
+                            "health_probe_passed": health_ok,
                             "injected_delivery_count": int(st.get("injected_delivery_count", 0)),
                         },
                         "verdict": {

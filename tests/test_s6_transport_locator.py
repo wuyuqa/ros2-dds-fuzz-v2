@@ -401,15 +401,15 @@ def test_s6_and_6mod_cli_planning_smoke(tmp_path: Path):
     assert j1["taxonomy_coverage"]["capability_coverage_pct"] == 88.24
     assert j1["taxonomy_coverage"]["weighted_coverage_pct"] == 88.41
 
-    out_6m = tmp_path / "plan_6mod"
+    out_6m = tmp_path / "plan_7mod"
     rc2 = subprocess.run(
         [
             sys.executable,
             str(REPO_ROOT / "scripts" / "run_fuzz_campaign.py"),
             "--exploratory-profile",
-            str(REPO_ROOT / "config" / "unified_fuzz" / "profiles" / "r2f-unified-6mod-suite.json"),
+            str(REPO_ROOT / "config" / "unified_fuzz" / "profiles" / "r2f-unified-7mod-suite.json"),
             "--cycle-id",
-            "suite6_plan_test",
+            "suite7_plan_test",
             "--output-root",
             str(out_6m),
             "--allow-dirty-source",
@@ -425,4 +425,4 @@ def test_s6_and_6mod_cli_planning_smoke(tmp_path: Path):
     assert set(s6_rollup["module_ids"]) == {"s1", "s3", "s4", "s5", "s6", "s8"}
     assert j2["global_taxonomy_rollup"]["active_modules"]["s6"]["capability_coverage_pct"] == 88.24
     assert j2["global_taxonomy_rollup"]["active_modules"]["s6"]["weighted_coverage_pct"] == 88.41
-    assert j2["global_taxonomy_rollup"]["full_dds_three_8module_summary"]["implemented_module_bug_denominator"] == 170
+    assert j2["global_taxonomy_rollup"]["full_dds_three_8module_summary"]["implemented_module_bug_denominator"] == 189

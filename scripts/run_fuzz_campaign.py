@@ -29,6 +29,10 @@ from r2f.campaign.runner import (RUNTIME_BOUNDARIES, run_exploratory_cycle,
                                  runtime_for_boundary)
 from r2f.campaign.scheduler import ExploratoryScheduler
 from r2f.campaign.sut_support import policy_from as candidate_policy
+from r2f.core.pipeline_audit import (
+    build_pipeline_audit,
+    render_pipeline_audit_markdown,
+)
 from r2f.core.taxonomy import (
     compute_global_taxonomy_rollup,
     compute_taxonomy_coverage,
@@ -259,6 +263,20 @@ def main(argv=None):
         cand_summary_path = root / "global_candidate_summary.json"
         _atomic_json(cand_summary_path, cand_summary)
 
+        pipeline_audit = build_pipeline_audit(
+            module_cycles,
+            global_rollup,
+            cand_summary,
+            execute=bool(args.execute),
+        )
+        pipeline_audit_path = root / "pipeline_audit.json"
+        _atomic_json(pipeline_audit_path, pipeline_audit)
+        pipeline_audit_md_path = root / "pipeline_audit.md"
+        pipeline_audit_md_path.write_text(
+            render_pipeline_audit_markdown(pipeline_audit),
+            encoding="utf-8",
+        )
+
         suite_stop = "execute_false_planned_only" if not args.execute else "suite_completed"
         suite_mod_label = "unified_" + "_".join(c["module_id"] for c in module_cycles) if module_cycles else "unified_suite"
         summary = {
@@ -274,9 +292,12 @@ def main(argv=None):
             "stop_reason": suite_stop,
             "total_selected": total_selected,
             "formal_root_cause_count": total_formal_root_causes,
+            "overall_pipeline_healthy": bool(pipeline_audit.get("overall_pipeline_healthy")),
             "global_taxonomy_rollup": global_rollup,
             "global_taxonomy_rollup_path": str(rollup_path),
             "global_candidate_summary_path": str(cand_summary_path),
+            "pipeline_audit_path": str(pipeline_audit_path),
+            "pipeline_audit_md_path": str(pipeline_audit_md_path),
             "cycles": module_cycles,
             "final_cycle": module_cycles[-1] if module_cycles else None,
         }
@@ -287,7 +308,9 @@ def main(argv=None):
                 "stop_reason",
                 "total_selected",
                 "formal_root_cause_count",
+                "overall_pipeline_healthy",
                 "global_taxonomy_rollup",
+                "pipeline_audit_path",
                 "output_root",
             )
         }, indent=2))

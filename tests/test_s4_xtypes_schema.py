@@ -440,7 +440,7 @@ def test_s4_and_5mod_unified_cli_planning(tmp_path):
             sys.executable,
             str(REPO_ROOT / "scripts/run_fuzz_campaign.py"),
             "--exploratory-profile",
-            str(REPO_ROOT / "config/unified_fuzz/profiles/r2f-unified-5mod-suite.json"),
+            str(REPO_ROOT / "config/unified_fuzz/profiles/r2f-unified-7mod-suite.json"),
             "--cycle-id",
             "u5_plan_test",
             "--output-root",
