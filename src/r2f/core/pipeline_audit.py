@@ -351,6 +351,7 @@ def build_pipeline_audit(
     global_rollup: Mapping[str, Any],
     global_candidate_summary: Mapping[str, Any],
     *,
+    global_root_cause_summary: Mapping[str, Any] | None = None,
     execute: bool,
 ) -> dict[str, Any]:
     """Build a structured 7-stage end-to-end completeness audit across all suite modules."""
@@ -402,6 +403,14 @@ def build_pipeline_audit(
             "global_candidate_summary_formal": int(
                 global_candidate_summary.get("total_formal_root_cause_count") or 0
             ),
+            "deduplicated_root_cause_count": int(
+                (global_root_cause_summary or {}).get("deduplicated_root_cause_count")
+                if global_root_cause_summary is not None
+                else total_formal
+            ),
+            "cross_rmw_root_cause_count": int(
+                (global_root_cause_summary or {}).get("cross_rmw_root_cause_count") or 0
+            ),
         },
         "global_taxonomy_summary": global_rollup.get("full_dds_three_8module_summary") or {},
         "active_7module_summary": global_rollup.get("active_7module_summary") or {},
@@ -422,7 +431,7 @@ def render_pipeline_audit_markdown(audit: Mapping[str, Any]) -> str:
         f"- **整链健康判定**：`overall_pipeline_healthy = {audit.get('overall_pipeline_healthy')}`",
         f"- **总执行用例**：`{totals.get('executed_cases', 0)}`（`Depth-1 BFS = {totals.get('depth1_bfs_cases', 0)}` + `Depth-2/3 组合 = {totals.get('depth2_plus_combo_cases', 0)}`）",
         f"- **前置门控通过率**：`{totals.get('precondition_pass_rate_pct', 0.0)}%`（`{totals.get('precondition_passed', 0)}/{totals.get('executed_cases', 0)}`，未满足门控泄漏候选 **`{totals.get('inconclusive_candidate_leaks', 0)}`**）",
-        f"- **候选与胶囊闭环**：`{totals.get('formal_root_cause_count', 0)}` 组正式候选（胶囊齐备率 `{totals.get('formal_candidates_with_capsule', 0)}/{totals.get('formal_root_cause_count', 0)}`）、`{totals.get('differential_group_count', 0)}` 组跨 RMW 差分",
+        f"- **候选与胶囊闭环**：`{totals.get('formal_root_cause_count', 0)}` 组单模块正式候选 → 跨 RMW 全局聚合 **`{totals.get('deduplicated_root_cause_count', totals.get('formal_root_cause_count', 0))}`** 项独立根因（胶囊齐备率 `{totals.get('formal_candidates_with_capsule', 0)}/{totals.get('formal_root_cause_count', 0)}`）、`{totals.get('differential_group_count', 0)}` 组跨 RMW 差分",
         f"- **全局 Taxonomy 覆盖**：非 Security 7 模块加权 **`{a7.get('weighted_coverage_pct', 0.0)}%`**（`{a7.get('historical_bug_denominator', 189)}` 分母） / 未缩减全库 `196` 总分母加权 **`{g8.get('global_weighted_coverage_of_196_pct', 0.0)}%`**",
         "",
         "## 逐模块七阶段漏斗明细",

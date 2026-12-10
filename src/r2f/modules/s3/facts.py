@@ -9,6 +9,28 @@ from typing import Any, Mapping
 from r2f.core.pipeline import PreconditionCheck, PreconditionReport
 
 
+_DDS_STDERR_ERROR_TOKENS = (
+    "nn_reorder_nackmap",
+    "incorrect max sequence",
+    "assertion",
+    "segmentation fault",
+    "double free",
+    "corrupt",
+    "malformed",
+    "fatal",
+    "abort",
+    "bad_alloc",
+    "terminate called",
+)
+
+
+def _has_dds_stderr_error(stderr_tail: str) -> bool:
+    if not stderr_tail:
+        return False
+    low = stderr_tail.lower()
+    return any(tok in low for tok in _DDS_STDERR_ERROR_TOKENS)
+
+
 def _is_crash(exit_info: Mapping[str, Any]) -> bool:
     if exit_info.get("timed_out"):
         return False
@@ -100,6 +122,22 @@ class S3FactProducer:
             if e.get("kind") in ("liveliness_changed", "liveliness_lost")
         )
         msg_lost_cbs = sum(1 for e in sub_qos if e.get("kind") == "message_lost")
+        liveliness_not_alive_cbs = sum(
+            1
+            for e in (sub_qos + pub_qos)
+            if e.get("kind") == "liveliness_changed" and int(e.get("not_alive_count") or 0) > 0
+        )
+        sub_stderr_tail = str(sub_exit.get("stderr_tail") or "")
+        pub_stderr_tail = str(pub_exit.get("stderr_tail") or "")
+        sub_dds_error = _has_dds_stderr_error(sub_stderr_tail)
+        pub_dds_error = _has_dds_stderr_error(pub_stderr_tail)
+        inj_submsg_kinds = sorted(
+            {
+                str(p.get("submessage_kind") or p.get("kind") or p.get("label") or "").upper()
+                for p in injected_packets
+                if isinstance(p, Mapping) and (p.get("submessage_kind") or p.get("kind") or p.get("label"))
+            }
+        )
 
         # Duplicate seed IDs check
         seed_ids = [str(e.get("value", "")).split("_")[:4] for e in seed_events]
@@ -122,6 +160,7 @@ class S3FactProducer:
             "data_template_captured": data_tpl_ok,
             "ack_template_captured": ack_tpl_ok,
             "injected_packet_count": len(injected_packets),
+            "injected_submessage_kinds": inj_submsg_kinds,
             "injected_packet_hashes": [p.get("raw_sha256") for p in injected_packets[:16]],
             "wire_traffic": traffic,
             "sut_response_packets": sut_resp_pkts,
@@ -138,7 +177,12 @@ class S3FactProducer:
             "other_rx_samples": other_events[:4],
             "deadline_callback_count": deadline_cbs,
             "liveliness_callback_count": liveliness_cbs,
+            "liveliness_not_alive_callback_count": liveliness_not_alive_cbs,
             "message_lost_callback_count": msg_lost_cbs,
+            "sub_stderr_tail": sub_stderr_tail[-400:],
+            "pub_stderr_tail": pub_stderr_tail[-400:],
+            "sub_dds_error_detected": sub_dds_error,
+            "pub_dds_error_detected": pub_dds_error,
             "sub_signal_crash": _is_crash(sub_exit),
             "pub_signal_crash": _is_crash(pub_exit),
             "sub_signal": sub_exit.get("signal_name"),

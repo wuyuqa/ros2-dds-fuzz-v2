@@ -18,6 +18,35 @@ RSS_SPIKE_THRESHOLD_KB = 65536  # >= 64 MiB
 FD_SPIKE_THRESHOLD = 32
 STORM_MIN_PACKETS = 120
 STORM_MIN_AMP_RATIO = 50.0
+CPU_SPIN_THRESHOLD_TICKS = 15
+
+
+def _is_expected_unauth_rtps_window_advance(facts: Mapping[str, Any]) -> bool:
+    """Return True when health drop is strictly expected unauthenticated RTPS window advance.
+
+    Without DDS Security (SROS2), a forged HEARTBEAT/GAP carrying a higher ``firstSN`` or
+    ``gapList.base`` legitimately advances a StatefulReader's minimum expected sequence number
+    per OMG RTPS v2.3 §8.4.12, causing subsequent lower-SN health probes to be skipped cleanly.
+    Real implementation defects (e.g. Fast DDS DATA_FRAG+GAP CPU spinlock / permanent hang, or
+    Cyclone DDS inverted-HEARTBEAT UINT64_MAX wrap) exhibit at least one objective fault signal:
+    process timeout, CPU spin, DDS error log on stderr, or spurious not-alive liveliness flap.
+    """
+    if facts.get("sub_timed_out") or facts.get("pub_timed_out"):
+        return False
+    if str(facts.get("target_direction", "reader")) != "reader":
+        return False
+    sub_cpu = facts.get("sub_cpu_delta_ticks")
+    pub_cpu = facts.get("pub_cpu_delta_ticks")
+    if (isinstance(sub_cpu, int) and sub_cpu >= CPU_SPIN_THRESHOLD_TICKS) or (
+        isinstance(pub_cpu, int) and pub_cpu >= CPU_SPIN_THRESHOLD_TICKS
+    ):
+        return False
+    if facts.get("sub_dds_error_detected") or facts.get("pub_dds_error_detected"):
+        return False
+    if int(facts.get("liveliness_not_alive_callback_count", 0)) > 0:
+        return False
+    kinds = {str(k).upper() for k in (facts.get("injected_submessage_kinds") or [])}
+    return bool(kinds & {"HEARTBEAT", "GAP"})
 
 
 def derive_s3_candidate_key(facts: Mapping[str, Any], verdict: Mapping[str, Any]) -> CandidateKey:
@@ -113,8 +142,29 @@ class S3Oracle:
             v["candidate_key"] = derive_s3_candidate_key(facts, v).to_dict()
             return v
 
-        # 2. Hang / deadlock on Pub or Sub, or total health probe failure
-        if facts.get("sub_timed_out") or facts.get("pub_timed_out") or not facts.get("health_probe_passed"):
+        # 2. Hang / deadlock / CPU spinlock on Pub or Sub, or anomalous health probe failure
+        sub_cpu = facts.get("sub_cpu_delta_ticks")
+        pub_cpu = facts.get("pub_cpu_delta_ticks")
+        cpu_spin = (isinstance(sub_cpu, int) and sub_cpu >= CPU_SPIN_THRESHOLD_TICKS) or (
+            isinstance(pub_cpu, int) and pub_cpu >= CPU_SPIN_THRESHOLD_TICKS
+        )
+        health_dropped = not facts.get("health_probe_passed")
+        if health_dropped and _is_expected_unauth_rtps_window_advance(facts):
+            return {
+                "verdict": "pass",
+                "candidate_eligible": False,
+                "rule_id": None,
+                "expected_protocol_behavior": "unauthenticated_rtps_window_advance",
+                "target_id": target_id,
+                "operator_id": operator_id,
+                "family": family,
+                "rmw": rmw,
+                "reason": (
+                    f"Health probe skipped by expected unauthenticated HEARTBEAT/GAP sequence-window "
+                    f"advance on {rmw} under {operator_id} (clean exit, sub_cpu={sub_cpu}, no DDS error)."
+                ),
+            }
+        if facts.get("sub_timed_out") or facts.get("pub_timed_out") or cpu_spin or health_dropped:
             v = {
                 "verdict": "anomaly",
                 "candidate_eligible": True,
@@ -127,7 +177,7 @@ class S3Oracle:
                 "reason": (
                     f"Endpoint hang/health drop on {rmw} under {operator_id} "
                     f"(sub_to={facts.get('sub_timed_out')}, pub_to={facts.get('pub_timed_out')}, "
-                    f"health={facts.get('health_received_count')})."
+                    f"sub_cpu={sub_cpu}, health={facts.get('health_received_count')})."
                 ),
             }
             v["candidate_key"] = derive_s3_candidate_key(facts, v).to_dict()

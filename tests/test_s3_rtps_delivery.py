@@ -219,6 +219,65 @@ def test_s3_oracle_all_rules_and_precondition_gating():
     assert v_inc["verdict"] == "inconclusive"
     assert v_inc["candidate_eligible"] is False
 
+    # 8. Expected unauthenticated HEARTBEAT/GAP window advance -> pass (not false-positive hang)
+    v_unauth = oracle.evaluate(
+        None,
+        prod.produce(
+            _raw(
+                target_direction="reader",
+                operator_id="s3.b1.hb_count_int32_wrap",
+                injected_packets=[{"index": 0, "submessage_kind": "HEARTBEAT", "raw_sha256": "bbb"}],
+                rx_events=[{"event": "rx", "phase": "seed", "value": "SEED_n1_0"}],
+                sub_qos_events=[{"kind": "message_lost", "total_count": 24}],
+                sub_proc_metrics={"rss_delta_kb": 0, "fd_delta": 0, "cpu_delta_ticks": 1},
+            )
+        ),
+    )
+    assert v_unauth["verdict"] == "pass"
+    assert v_unauth["candidate_eligible"] is False
+    assert v_unauth["expected_protocol_behavior"] == "unauthenticated_rtps_window_advance"
+
+    # 9. Genuine inverted-HEARTBEAT Cyclone DDS bug (stderr error + not_alive flap) -> anomaly
+    v_cyclone_bug = oracle.evaluate(
+        None,
+        prod.produce(
+            _raw(
+                target_direction="reader",
+                rmw="rmw_cyclonedds_cpp",
+                operator_id="s3.b3.heartbeat_liveliness_spoof",
+                injected_packets=[{"index": 0, "submessage_kind": "HEARTBEAT", "raw_sha256": "ccc"}],
+                rx_events=[{"event": "rx", "phase": "seed", "value": "SEED_n1_0"}],
+                sub_qos_events=[{"kind": "liveliness_changed", "alive_count": 0, "not_alive_count": 1}],
+                subscriber_exit={
+                    "returncode": 0,
+                    "signal_name": None,
+                    "timed_out": False,
+                    "stderr_tail": "tev: nn_reorder_nackmap: incorrect max sequence number supplied (maxseq 18446744073709551615)",
+                },
+                sub_proc_metrics={"rss_delta_kb": 0, "fd_delta": 0, "cpu_delta_ticks": 2},
+            )
+        ),
+    )
+    assert v_cyclone_bug["verdict"] == "anomaly"
+    assert v_cyclone_bug["rule_id"] == RULE_ENDPOINT_HANG
+
+    # 10. Genuine Fast DDS DATA_FRAG+GAP CPU spinlock + hang -> anomaly
+    v_spin = oracle.evaluate(
+        None,
+        prod.produce(
+            _raw(
+                target_direction="reader",
+                operator_id="s3.b4.frag_gap_hb_multi_sn_evict",
+                injected_packets=[{"index": 0, "submessage_kind": "GAP", "raw_sha256": "ddd"}],
+                rx_events=[{"event": "rx", "phase": "seed", "value": "SEED_n1_0"}],
+                subscriber_exit={"returncode": -9, "signal_name": "SIGKILL", "timed_out": True},
+                sub_proc_metrics={"rss_delta_kb": 0, "fd_delta": 0, "cpu_delta_ticks": 57},
+            )
+        ),
+    )
+    assert v_spin["verdict"] == "anomaly"
+    assert v_spin["rule_id"] == RULE_ENDPOINT_HANG
+
 
 def test_s3_cycle_auto_control_denoise_resume_and_replay(tmp_path: Path):
     profile = json.loads(

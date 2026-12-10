@@ -10,16 +10,16 @@
 
 | 模块 ID（`DDS_three` L2） | 历史 Bug 权重 | 实测能力覆盖 | 纯黑盒公开面覆盖 | 历史 Bug 加权覆盖 | 已确认独立真实缺陷 |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| `S5_WIRE_CDR_PAYLOAD` | 45 | `92.59%` (`25/27`) | `92.59%` | **`95.56%`** | **9** |
+| `S5_WIRE_CDR_PAYLOAD` | 45 | `92.59%` (`25/27`) | `92.59%` | **`95.56%`** | **13** |
 | `S8_ENTITY_API_LIFECYCLE_STATUS` | 35 | `100.00%` (`16/16`) | `100.0%` | **`100.00%`** | **4** |
 | `S4_TYPE_SCHEMA_XTYPES` | 32 | `93.75%` (`15/16`) | `100.0%` | **`93.75%`** | **5** |
 | `S6_TRANSPORT_LOCATOR_REACHABILITY` | 23 | `88.24%` (`15/17`) | `100.0%` | **`88.41%`** | **5** |
 | `S3_RTPS_DELIVERY_TEMPORAL` | 20 | `100.00%` (`16/16`) | `100.0%` | **`100.00%`** | **2** |
 | `S2_QOS_POLICY_HISTORY_RESOURCE` | 19 | `93.75%` (`15/16`) | `100.0%` | **`92.71%`** | **3** |
 | `S1_DISCOVERY_MATCHING_GRAPH` | 15 | `100.00%` (`16/16`) | `100.0%` | **`100.00%`** | **7** |
-| **非 Security 7 模块合计（`7/7`）** | **189** | **`95.16%` (`118/124`)** | **`98.33%` (`118/120`)** | **`95.74%` (`180.95/189`)** | **35** |
+| **非 Security 7 模块合计（`7/7`）** | **189** | **`95.16%` (`118/124`)** | **`98.33%` (`118/120`)** | **`95.74%` (`180.95/189`)** | **39** |
 | 非目标范围：`S7_SECURITY_POLICY_CRYPTO` | 7 | — | — | — | — |
-| **未缩减 `DDS_three` 全库总分母** | **196** | — | — | **`92.32%` (`180.95/196`)** | **35** |
+| **未缩减 `DDS_three` 全库总分母** | **196** | — | — | **`92.32%` (`180.95/196`)** | **39** |
 
 ## 端到端 7 阶段流水线
 
@@ -43,7 +43,8 @@ python3 -m pytest -m "s1_fast or s2 or s3 or s4 or s5 or s6 or s8" \
   tests/test_s1_discovery_wire.py tests/test_s2_qos_resource.py \
   tests/test_s3_rtps_delivery.py tests/test_s4_xtypes_schema.py \
   tests/test_s5_wire_cdr.py tests/test_s6_transport_locator.py \
-  tests/test_s8_lifecycle_and_unified.py tests/test_pipeline_audit.py -q
+  tests/test_s8_lifecycle_and_unified.py tests/test_pipeline_audit.py \
+  tests/test_triage_and_ddmin.py -q
 ```
 
 ### 2. 一键全七模块联合执行（自动生成 7 阶段体检报告 `pipeline_audit.json/.md`）
@@ -87,10 +88,25 @@ python3 scripts/replay_s1.py <path/to/capsule.json> \
 python3 scripts/replay_s1.py --verify results/replay-check/replay-report.json
 ```
 
+### 5. 离线跨 RMW 根因聚合、稳定性复核与 `ddmin` 最小化规约
+
+- 联合执行会自动产出 `global_root_cause_summary.json`（跨 RMW / 跨变体保守根因聚合，保留完整 `formal_candidates` 映射）。
+- 对单胶囊或整批联合目录执行多域稳定性验证（含 `flaky` 保护）与 7 模块通用 Zeller `ddmin` 最小化：
+
+```bash
+# 单胶囊稳定性验证 + ddmin 最小化（产出 minimal_capsule.json 及终审 replay-report.json）
+python3 scripts/triage_minimize.py --capsule <path/to/capsule.json> \
+  --output-dir results/triage-single --base-domain 180 --stability-repeats 2
+
+# 整批联合运行目录一键离线 Triage（不修改原目录内任何文件）
+python3 scripts/triage_minimize.py --campaign-root results/unified-7mod-run \
+  --output-dir results/triage-batch --base-domain 180 --stability-repeats 2 --only-depth2-ddmin
+```
+
 ## 文档导航
 
 - [系统架构与七阶段流水线](docs/architecture.md)：核心抽象、七大黑盒载体、侧信道与 `pipeline_audit` 审计设计。
 - [Taxonomy 覆盖总账](docs/taxonomy-coverage.md)：`DDS_three` 196 条分类映射、双口径统计与排除项透明声明。
-- [已确认独立真实缺陷总台账（35 项）](docs/vulnerability-ledger.md)：跨七模块、经异域 `--verify` 复核的 35 个真实缺陷清单与证据入口。
+- [已确认独立真实缺陷总台账（39 项，含 0day 分级）](docs/vulnerability-ledger.md)：跨七模块、经异域 `--verify` 复核的 39 个真实缺陷清单（27 项高置信 0day / 6 项关联变体未修复 / 6 项已知未合入）与证据入口。
 - [核心工程决策合同](docs/decisions.md)：纯黑盒攻击面边界、前置门控、去重与隔离卫生规范。
 - [Agent 协作约束](AGENTS.md)：仓库操作纪律、Git 提交流程与运行安全要求。

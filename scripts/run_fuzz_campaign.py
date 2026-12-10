@@ -33,6 +33,7 @@ from r2f.core.pipeline_audit import (
     build_pipeline_audit,
     render_pipeline_audit_markdown,
 )
+from r2f.core.triage import aggregate_global_root_causes
 from r2f.core.taxonomy import (
     compute_global_taxonomy_rollup,
     compute_taxonomy_coverage,
@@ -263,10 +264,19 @@ def main(argv=None):
         cand_summary_path = root / "global_candidate_summary.json"
         _atomic_json(cand_summary_path, cand_summary)
 
+        global_root_cause_summary = aggregate_global_root_causes(
+            global_formal_candidates,
+            campaign_id=campaign_id,
+            profile_id=profile.get("profile_id"),
+        )
+        root_cause_summary_path = root / "global_root_cause_summary.json"
+        _atomic_json(root_cause_summary_path, global_root_cause_summary)
+
         pipeline_audit = build_pipeline_audit(
             module_cycles,
             global_rollup,
             cand_summary,
+            global_root_cause_summary=global_root_cause_summary,
             execute=bool(args.execute),
         )
         pipeline_audit_path = root / "pipeline_audit.json"
@@ -292,10 +302,14 @@ def main(argv=None):
             "stop_reason": suite_stop,
             "total_selected": total_selected,
             "formal_root_cause_count": total_formal_root_causes,
+            "deduplicated_root_cause_count": int(
+                global_root_cause_summary.get("deduplicated_root_cause_count", 0)
+            ),
             "overall_pipeline_healthy": bool(pipeline_audit.get("overall_pipeline_healthy")),
             "global_taxonomy_rollup": global_rollup,
             "global_taxonomy_rollup_path": str(rollup_path),
             "global_candidate_summary_path": str(cand_summary_path),
+            "global_root_cause_summary_path": str(root_cause_summary_path),
             "pipeline_audit_path": str(pipeline_audit_path),
             "pipeline_audit_md_path": str(pipeline_audit_md_path),
             "cycles": module_cycles,
@@ -308,8 +322,10 @@ def main(argv=None):
                 "stop_reason",
                 "total_selected",
                 "formal_root_cause_count",
+                "deduplicated_root_cause_count",
                 "overall_pipeline_healthy",
                 "global_taxonomy_rollup",
+                "global_root_cause_summary_path",
                 "pipeline_audit_path",
                 "output_root",
             )
