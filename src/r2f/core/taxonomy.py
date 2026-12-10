@@ -111,24 +111,29 @@ S1_FAMILIES: tuple[TaxonomyFamily, ...] = (
         title="Participant discovery update, lease, profile & identity uniqueness",
         historical_bug_count=6,
         capabilities=(
-            TaxonomyCapability("S1.B1.participant_lifecycle", "S1.B1", "Participant add/remove/recreate discovery announcements"),
-            TaxonomyCapability("S1.B1.lease_expiry_rejoin", "S1.B1", "Participant lease duration / liveness drop & rejoin"),
-            TaxonomyCapability("S1.B1.profile_discovery", "S1.B1", "Discovery transport/unicast/multicast profile configuration"),
-            TaxonomyCapability("S1.B1.identity_uniqueness", "S1.B1", "Participant/endpoint GUID & incarnation identity uniqueness"),
+            TaxonomyCapability("S1.B1.spdp_guid_uniqueness", "S1.B1", "SPDP participant GUID uniqueness & duplicate/zero identity handling"),
+            TaxonomyCapability("S1.B1.spdp_lease_boundary", "S1.B1", "SPDP PID_PARTICIPANT_LEASE_DURATION zero/short/boundary expiry"),
+            TaxonomyCapability("S1.B1.spdp_version_vendor_builtin", "S1.B1", "SPDP protocol version, vendor ID & builtin endpoint set validation"),
+            TaxonomyCapability("S1.B1.spdp_param_list_framing", "S1.B1", "SPDP PL_CDR parameter length, alignment & sentinel validation"),
+            TaxonomyCapability("S1.B1.pdp_announce_dispose_churn", "S1.B1", "Remote participant announce/dispose churn & proxy state cleanup"),
+            TaxonomyCapability("S1.B1.discovery_profile_transport", "S1.B1", "Unicast/multicast discovery profile & locator propagation"),
         ),
     ),
     TaxonomyFamily(
         family_id="S1.B3",
         l0_group="L0_DDSI_RTPS_INTEROP",
         l2_module="S1_DISCOVERY_MATCHING_GRAPH",
-        title="Endpoint graph projection, QoS matching, CFT predicates & cross-RMW discovery",
+        title="Endpoint graph projection, PDP/EDP ordering, QoS/CFT predicates & cross-RMW discovery",
         historical_bug_count=8,
         capabilities=(
-            TaxonomyCapability("S1.B3.endpoint_projection", "S1.B3", "ROS graph / builtin topic endpoint discovery projection"),
-            TaxonomyCapability("S1.B3.qos_matching", "S1.B3", "Reliability/Durability/Liveliness/Deadline matching predicates"),
-            TaxonomyCapability("S1.B3.cft_boundary_predicate", "S1.B3", "Content-Filtered Topic (CFT) SQL length & parameter boundary"),
-            TaxonomyCapability("S1.B3.cft_state_transition", "S1.B3", "Dynamic CFT valid->invalid->valid runtime state transitions"),
-            TaxonomyCapability("S1.B3.cross_rmw_discovery", "S1.B3", "Fast DDS <-> Cyclone DDS same-domain cross-RMW discovery & matching"),
+            TaxonomyCapability("S1.B3.pdp_edp_ordering_race", "S1.B3", "Out-of-order SEDP before SPDP and SPDP-dispose during SEDP assignment"),
+            TaxonomyCapability("S1.B3.sedp_topic_type_bounds", "S1.B3", "SEDP topic/type/entity string length, encoding & NUL boundary handling"),
+            TaxonomyCapability("S1.B3.graph_projection_reconciliation", "S1.B3", "ROS graph API projection & post-dispose stale entity cleanup"),
+            TaxonomyCapability("S1.B3.sedp_qos_predicate_bounds", "S1.B3", "SEDP reliability/durability/ownership QoS enum & matching predicates"),
+            TaxonomyCapability("S1.B3.sedp_wire_cft_property", "S1.B3", "SEDP wire PID_CONTENT_FILTER_PROPERTY expression & parameter bounds"),
+            TaxonomyCapability("S1.B3.api_cft_predicate_transition", "S1.B3", "Public API Content-Filtered Topic boundary & state transitions"),
+            TaxonomyCapability("S1.B3.cross_participant_scoped_lookup", "S1.B3", "Multi-participant scoped topic lookup & endpoint count consistency"),
+            TaxonomyCapability("S1.B3.cross_rmw_discovery_matching", "S1.B3", "Fast DDS <-> Cyclone DDS cross-RMW discovery & QoS matching"),
         ),
     ),
     TaxonomyFamily(
@@ -138,8 +143,8 @@ S1_FAMILIES: tuple[TaxonomyFamily, ...] = (
         title="Discovery precondition & namespace/type boundary handling",
         historical_bug_count=1,
         capabilities=(
-            TaxonomyCapability("S1.B4.namespace_type_boundary", "S1.B4", "Namespace qualification & topic-type compatibility boundaries"),
-            TaxonomyCapability("S1.B4.peer_absence_precondition", "S1.B4", "Peer absence / readiness barrier & precondition gating"),
+            TaxonomyCapability("S1.B4.readiness_barrier_precondition", "S1.B4", "Discovery port & baseline match readiness precondition gating"),
+            TaxonomyCapability("S1.B4.namespace_type_boundary", "S1.B4", "Namespace qualification & topic-type mismatch rejection boundary"),
         ),
     ),
 )
@@ -275,52 +280,33 @@ def infer_s1_capabilities(
     include_registered_catalog: bool = False,
 ) -> set[str]:
     """Infer covered S1 taxonomy capabilities from a profile or the registered S1 catalog."""
-    caps: set[str] = set()
     if include_registered_catalog:
-        # Registered S1 targets/operators/profiles in r2f cover the full S1.B1/B3/B4 surface.
-        caps.update({
-            "S1.B1.participant_lifecycle",
-            "S1.B1.lease_expiry_rejoin",
-            "S1.B1.profile_discovery",
-            "S1.B1.identity_uniqueness",
-            "S1.B3.endpoint_projection",
-            "S1.B3.qos_matching",
-            "S1.B3.cft_boundary_predicate",
-            "S1.B3.cft_state_transition",
-            "S1.B3.cross_rmw_discovery",
-            "S1.B4.namespace_type_boundary",
-            "S1.B4.peer_absence_precondition",
-        })
-        return caps
+        return set(list_capabilities("s1").keys())
 
+    caps: set[str] = set()
     if not profile:
         return caps
 
-    caps.add("S1.B4.peer_absence_precondition")
+    caps.add("S1.B4.readiness_barrier_precondition")
     target_ids = set(profile.get("target_ids") or [])
     ops = set(profile.get("operator_whitelist") or [])
     rmws = list(profile.get("rmws") or [])
     surfaces = set(profile.get("surfaces") or [])
 
     if "discovery.participant_identity.fuzz_v1" in target_ids or any("participant" in o for o in ops):
-        caps.update({"S1.B1.participant_lifecycle", "S1.B1.identity_uniqueness"})
+        caps.update({"S1.B1.pdp_announce_dispose_churn", "S1.B1.spdp_guid_uniqueness"})
     if "discovery.participant_lease.fuzz_v1" in target_ids or any("lease" in o for o in ops):
-        caps.add("S1.B1.lease_expiry_rejoin")
+        caps.add("S1.B1.spdp_lease_boundary")
     if "discovery.profile_behavior.fuzz_v1" in target_ids or any("profile" in o or "transport" in o for o in ops):
-        caps.add("S1.B1.profile_discovery")
+        caps.add("S1.B1.discovery_profile_transport")
     if "discovery.endpoint_projection.fuzz_v1" in target_ids or "discovery.endpoint_topology.fuzz_v1" in target_ids:
-        caps.add("S1.B3.endpoint_projection")
+        caps.update({"S1.B3.graph_projection_reconciliation", "S1.B3.cross_participant_scoped_lookup"})
     if "discovery.matching_qos.fuzz_v1" in target_ids or any("qos" in o or "deadline" in o or "liveliness" in o for o in ops):
-        caps.add("S1.B3.qos_matching")
+        caps.add("S1.B3.sedp_qos_predicate_bounds")
     if any("filter" in o for o in ops) or "topology_search" in profile:
-        topo_samples = (profile.get("topology_search") or {}).get("samples") or []
-        variants = {str((s.get("context") or {}).get("filter_variant", "")) for s in topo_samples}
-        if any("boundary" in v for v in variants) or "filter.expr" in ops:
-            caps.add("S1.B3.cft_boundary_predicate")
-        if any("state_transition" in v or "invalid" in v for v in variants):
-            caps.add("S1.B3.cft_state_transition")
+        caps.add("S1.B3.api_cft_predicate_transition")
     if any("namespace" in o or "type" in o for o in ops) or any("namespace" in s for s in surfaces):
         caps.add("S1.B4.namespace_type_boundary")
-    if profile.get("cross_rmw_pairs") or len(set(rmws)) >= 2 and profile.get("cross_rmw_discovery"):
-        caps.add("S1.B3.cross_rmw_discovery")
+    if profile.get("cross_rmw_pairs") or (len(set(rmws)) >= 2 and profile.get("cross_rmw_discovery")):
+        caps.add("S1.B3.cross_rmw_discovery_matching")
     return caps

@@ -182,7 +182,7 @@ def run_s1_cross_rmw_cycle(
                 env = dict(os.environ)
                 env["ROS_DOMAIN_ID"] = str(case_domain)
                 cmd = (
-                    f"ip link set lo up && source {ros_setup} && "
+                    f"ip link set lo up && ip link set lo multicast on && source {ros_setup} && "
                     f"{sys.executable} {runner_py} {worker_path} {xml_path} {topic} "
                     f"{pub_rmw} {sub_rmw} {pub_rel} {sub_rel} {duration} {namespace} {nonce}"
                 )
@@ -252,7 +252,13 @@ def run_s1_cross_rmw_cycle(
                 )
                 ledger.record(entry, ckey, status="unverified", is_differential=False)
 
-    caps = {"S1.B3.cross_rmw_discovery", "S1.B3.qos_matching", "S1.B3.endpoint_projection", "S1.B4.namespace_type_boundary", "S1.B4.peer_absence_precondition"}
+    caps = {
+        "S1.B3.cross_rmw_discovery_matching",
+        "S1.B3.sedp_qos_predicate_bounds",
+        "S1.B3.graph_projection_reconciliation",
+        "S1.B4.namespace_type_boundary",
+        "S1.B4.readiness_barrier_precondition",
+    }
     cov = compute_taxonomy_coverage("s1", caps, scope="executed" if execute else "planned")
     _atomic_json(out / "taxonomy_coverage.json", cov)
     ledger_dict = ledger.to_dict()
