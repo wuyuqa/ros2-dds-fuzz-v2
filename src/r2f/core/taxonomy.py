@@ -461,11 +461,147 @@ S4_FAMILIES: tuple[TaxonomyFamily, ...] = (
     ),
 )
 
+S6_FAMILIES: tuple[TaxonomyFamily, ...] = (
+    TaxonomyFamily(
+        family_id="S6.B1",
+        l0_group="L0_TRANSPORT_PLATFORM_DEPLOYMENT",
+        l2_module="S6_TRANSPORT_LOCATOR_REACHABILITY",
+        title="Locator selection, addressing bounds, self-reflection guard & multi-locator fallback",
+        historical_bug_count=2,
+        capabilities=(
+            TaxonomyCapability(
+                "S6.B1.unicast_multicast_locator_kind_and_port_bounds",
+                "S6.B1",
+                "SPDP/SEDP unicast/multicast locator kind (-1/0/unknown), port 0 & oversized locator list bounds",
+            ),
+            TaxonomyCapability(
+                "S6.B1.self_referential_locator_reflection_guard",
+                "S6.B1",
+                "Remote announcement of target's own metatraffic/user UDP port self-reflection amplification guard",
+            ),
+            TaxonomyCapability(
+                "S6.B1.multi_locator_unreachable_blackhole_fallback",
+                "S6.B1",
+                "Unreachable blackhole locator preceding valid loopback locator fallback reachability",
+            ),
+        ),
+    ),
+    TaxonomyFamily(
+        family_id="S6.B2",
+        l0_group="L0_TRANSPORT_PLATFORM_DEPLOYMENT",
+        l2_module="S6_TRANSPORT_LOCATOR_REACHABILITY",
+        title="SHM / DataSharing / zero-copy reachability, stale segment recovery & mixed CFT path selection",
+        historical_bug_count=4,
+        capabilities=(
+            TaxonomyCapability(
+                "S6.B2.wire_forged_shm_and_datasharing_locator",
+                "S6.B2",
+                "External UDP SPDP/SEDP forged LOCATOR_KIND_SHM (0x01000000) & PID_DATA_SHARING (0x8003) metadata",
+            ),
+            TaxonomyCapability(
+                "S6.B2.shm_peer_abrupt_crash_stale_segment_recovery",
+                "S6.B2",
+                "Default SHM peer abrupt SIGKILL mid-stream stale /dev/shm port/segment recovery for subsequent peers",
+            ),
+            TaxonomyCapability(
+                "S6.B2.mixed_shm_udp_and_cft_path_selection",
+                "S6.B2",
+                "ContentFilteredTopic subscriber receiving simultaneous default SHM peer and UDP-only peer traffic",
+            ),
+        ),
+    ),
+    TaxonomyFamily(
+        family_id="S6.B3",
+        l0_group="L0_TRANSPORT_PLATFORM_DEPLOYMENT",
+        l2_module="S6_TRANSPORT_LOCATOR_REACHABILITY",
+        title="Transport reconnection, ROS_DISCOVERY_SERVER recovery, dual-stack IPv4/IPv6 & ICMP/MTU boundaries",
+        historical_bug_count=9,
+        capabilities=(
+            TaxonomyCapability(
+                "S6.B3.discovery_server_restart_and_client_reconnect",
+                "S6.B3",
+                "Public ROS_DISCOVERY_SERVER server crash/restart client re-registration and data recovery",
+            ),
+            TaxonomyCapability(
+                "S6.B3.discovery_server_malformed_locator_and_prefix",
+                "S6.B3",
+                "ROS_DISCOVERY_SERVER malformed server GUID prefix and redirected locator resilience",
+            ),
+            TaxonomyCapability(
+                "S6.B3.virtual_nic_link_flap_and_address_recovery",
+                "S6.B3",
+                "Isolated veth0/veth1 virtual NIC link-down and link-up transport automatic reconnection",
+            ),
+            TaxonomyCapability(
+                "S6.B3.wildcard_0000_and_ipv6_dual_stack_locator",
+                "S6.B3",
+                "Wildcard 0.0.0.0 / ::, IPv4-mapped ::ffff:127.0.0.1 and LOCATOR_KIND_UDPv6 (::1) dual-stack addressing",
+            ),
+            TaxonomyCapability(
+                "S6.B3.icmp_port_unreachable_and_mtu_oversized_datagram",
+                "S6.B3",
+                "Closed UDP locator ICMP ECONNREFUSED error burst and max-UDP 65507B datagram boundary handling",
+            ),
+        ),
+    ),
+    TaxonomyFamily(
+        family_id="S6.B4",
+        l0_group="L0_TRANSPORT_PLATFORM_DEPLOYMENT",
+        l2_module="S6_TRANSPORT_LOCATOR_REACHABILITY",
+        title="Container/netns multi-homed interface selection, LOCALHOST discovery range & cross-domain isolation",
+        historical_bug_count=2,
+        capabilities=(
+            TaxonomyCapability(
+                "S6.B4.offline_optional_transport_rpath_build",
+                "S6.B4",
+                "Compile-time optional transport CMake/RPATH dynamic linker packaging (out of runtime blackbox scope)",
+                blackbox_public=False,
+            ),
+            TaxonomyCapability(
+                "S6.B4.netns_multihomed_interface_and_localhost_range",
+                "S6.B4",
+                "Multi-interface (lo + dummy0 + veth0) selection and ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST isolation",
+            ),
+            TaxonomyCapability(
+                "S6.B4.cross_domain_port_isolation_and_collision",
+                "S6.B4",
+                "Cross-ROS_DOMAIN_ID port adjacency isolation and out-of-domain packet rejection",
+            ),
+        ),
+    ),
+    TaxonomyFamily(
+        family_id="S6.B5",
+        l0_group="L0_TRANSPORT_PLATFORM_DEPLOYMENT",
+        l2_module="S6_TRANSPORT_LOCATOR_REACHABILITY",
+        title="Runtime locator/port migration, INFO_SRC/INFO_REPLY context, multi-home dedup & boundary products",
+        historical_bug_count=6,
+        capabilities=(
+            TaxonomyCapability(
+                "S6.B5.runtime_locator_port_migration_and_info_reply",
+                "S6.B5",
+                "Mid-session SEDP PID_UNICAST_LOCATOR port migration and RTPS INFO_SRC / INFO_REPLY_IP4 / INFO_REPLY handling",
+            ),
+            TaxonomyCapability(
+                "S6.B5.concurrent_locator_update_and_multihome_dedup",
+                "S6.B5",
+                "Redundant multi-locator single-SN deduplication and concurrent SEDP locator update race",
+            ),
+            TaxonomyCapability(
+                "S6.B5.external_dds_router_tls_product",
+                "S6.B5",
+                "Standalone eProsima DDS-Router product TLS configuration (excluded non-core product per DDS_three §3.0)",
+                blackbox_public=False,
+            ),
+        ),
+    ),
+)
+
 TAXONOMY_BY_MODULE: dict[str, tuple[TaxonomyFamily, ...]] = {
     "s5": S5_FAMILIES,
     "s1": S1_FAMILIES,
     "s3": S3_FAMILIES,
     "s4": S4_FAMILIES,
+    "s6": S6_FAMILIES,
     "s8": S8_FAMILIES,
 }
 
@@ -480,7 +616,8 @@ ALL_DDS_THREE_L2_BUG_COUNTS: dict[str, int] = {
     "s7": 7,   # S7_SECURITY_POLICY_CRYPTO
 }
 ACTIVE_FOUR_MODULES: tuple[str, ...] = ("s1", "s3", "s5", "s8")
-ACTIVE_IMPLEMENTED_MODULES: tuple[str, ...] = ("s1", "s3", "s4", "s5", "s8")
+ACTIVE_FIVE_MODULES: tuple[str, ...] = ("s1", "s3", "s4", "s5", "s8")
+ACTIVE_IMPLEMENTED_MODULES: tuple[str, ...] = ("s1", "s3", "s4", "s5", "s6", "s8")
 
 
 def list_capabilities(module_id: str) -> dict[str, TaxonomyCapability]:
@@ -589,10 +726,16 @@ def compute_global_taxonomy_rollup(
     *,
     scope: str = "executed",
 ) -> dict[str, Any]:
-    """Compute unified active-module (4-module 115 & 5-module 147) and full 8-module DDS_three (196) rollup."""
+    """Compute unified active-module (4-mod 115, 5-mod 147, 6-mod 170) and full 8-module DDS_three (196) rollup."""
     total_196 = sum(ALL_DDS_THREE_L2_BUG_COUNTS.values())
+    has_s6 = "s6" in module_reports
     has_s4 = "s4" in module_reports
-    impl_modules = ACTIVE_IMPLEMENTED_MODULES if has_s4 else ACTIVE_FOUR_MODULES
+    if has_s6:
+        impl_modules = ACTIVE_IMPLEMENTED_MODULES
+    elif has_s4:
+        impl_modules = ACTIVE_FIVE_MODULES
+    else:
+        impl_modules = ACTIVE_FOUR_MODULES
 
     def _summarize(mod_tuple: tuple[str, ...]) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
         denom = sum(ALL_DDS_THREE_L2_BUG_COUNTS[m] for m in mod_tuple)
@@ -638,15 +781,28 @@ def compute_global_taxonomy_rollup(
         return per_mod, summary
 
     mods_4, sum_4 = _summarize(ACTIVE_FOUR_MODULES)
-    mods_5, sum_5 = _summarize(ACTIVE_IMPLEMENTED_MODULES)
-    active_mods = mods_5 if has_s4 else mods_4
-    impl_denom = sum(ALL_DDS_THREE_L2_BUG_COUNTS[m] for m in ACTIVE_IMPLEMENTED_MODULES)
-    best_weighted_bugs = sum_5["weighted_covered_bugs"]
+    mods_5, sum_5 = _summarize(ACTIVE_FIVE_MODULES)
+    mods_6, sum_6 = _summarize(ACTIVE_IMPLEMENTED_MODULES)
+    if has_s6:
+        active_mods = mods_6
+        active_sum = sum_6
+    elif has_s4:
+        active_mods = mods_5
+        active_sum = sum_5
+    else:
+        active_mods = mods_4
+        active_sum = sum_4
 
+    impl_denom = active_sum["historical_bug_denominator"]
+    best_weighted_bugs = max(
+        sum_4["weighted_covered_bugs"],
+        sum_5["weighted_covered_bugs"],
+        sum_6["weighted_covered_bugs"],
+    )
     unimplemented = {
         mid: cnt
         for mid, cnt in ALL_DDS_THREE_L2_BUG_COUNTS.items()
-        if mid not in ACTIVE_IMPLEMENTED_MODULES
+        if mid not in impl_modules
     }
 
     return {
@@ -656,14 +812,13 @@ def compute_global_taxonomy_rollup(
         "active_modules": active_mods,
         "active_4module_summary": sum_4,
         "active_5module_summary": sum_5,
+        "active_6module_summary": sum_6,
         "full_dds_three_8module_summary": {
             "total_historical_bug_denominator": total_196,
-            "implemented_module_bug_denominator": impl_denom if has_s4 else sum_4["historical_bug_denominator"],
-            "implemented_share_of_total_pct": round(((impl_denom if has_s4 else sum_4["historical_bug_denominator"]) / total_196) * 100.0, 2),
+            "implemented_module_bug_denominator": impl_denom,
+            "implemented_share_of_total_pct": round((impl_denom / total_196) * 100.0, 2),
             "weighted_covered_bugs": best_weighted_bugs,
             "global_weighted_coverage_of_196_pct": round((best_weighted_bugs / total_196) * 100.0, 2) if total_196 else 0.0,
-            "unimplemented_modules": unimplemented if has_s4 else {
-                mid: cnt for mid, cnt in ALL_DDS_THREE_L2_BUG_COUNTS.items() if mid not in ACTIVE_FOUR_MODULES
-            },
+            "unimplemented_modules": unimplemented,
         },
     }

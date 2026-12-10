@@ -13,6 +13,7 @@ import pytest
 
 from r2f.core.registry import Registry
 from r2f.core.taxonomy import (
+    ACTIVE_FIVE_MODULES,
     ACTIVE_IMPLEMENTED_MODULES,
     ALL_DDS_THREE_L2_BUG_COUNTS,
     compute_global_taxonomy_rollup,
@@ -145,8 +146,9 @@ def test_s4_registry_coexistence_9375_taxonomy_and_5mod_147_rollup():
     register_s5(reg)
     register_s8(reg)
     assert s4_mod.id == "s4"
-    assert set(ACTIVE_IMPLEMENTED_MODULES) == {"s1", "s3", "s4", "s5", "s8"}
-    assert sum(ALL_DDS_THREE_L2_BUG_COUNTS[m] for m in ACTIVE_IMPLEMENTED_MODULES) == 147
+    assert set(ACTIVE_FIVE_MODULES) == {"s1", "s3", "s4", "s5", "s8"}
+    assert "s4" in ACTIVE_IMPLEMENTED_MODULES
+    assert sum(ALL_DDS_THREE_L2_BUG_COUNTS[m] for m in ACTIVE_FIVE_MODULES) == 147
     assert sum(ALL_DDS_THREE_L2_BUG_COUNTS.values()) == 196
 
     all_s4_caps = list_capabilities("s4")
@@ -169,7 +171,7 @@ def test_s4_registry_coexistence_9375_taxonomy_and_5mod_147_rollup():
             m,
             {cid for cid, cap in list_capabilities(m).items() if cap.blackbox_public},
         )
-        for m in ACTIVE_IMPLEMENTED_MODULES
+        for m in ACTIVE_FIVE_MODULES
     }
     rollup = compute_global_taxonomy_rollup(mod_reports)
     s5_sum = rollup["active_5module_summary"]
