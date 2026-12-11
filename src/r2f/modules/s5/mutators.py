@@ -144,6 +144,24 @@ S5_OPERATORS: dict[str, S5Operator] = {
             expect_invalid=True,
         ),
         S5Operator(
+            operator_id="b1.encap_xcdr2_uint8array",
+            family="S5.B1",
+            target_id=WIRE_CDR_INTEROP_TARGET,
+            msg_type="UInt8MultiArray",
+            description="UInt8MultiArray carrying XCDR2_LE (0x0007) encapsulation header mismatch with trailing bytes.",
+            capabilities=("S5.B1.xcdr2_encap", "S5.B2.seq_len_overflow"),
+            expect_invalid=True,
+        ),
+        S5Operator(
+            operator_id="b1.encap_dcdr2_fieldtype_corrupt",
+            family="S5.B1",
+            target_id=WIRE_CDR_INTEROP_TARGET,
+            msg_type="FieldType",
+            description="FieldType carrying D_CDR2_LE (0x0009) encapsulation header mismatch over CDR1 payload.",
+            capabilities=("S5.B1.xcdr2_encap", "S5.B1.alignment_padding"),
+            expect_invalid=True,
+        ),
+        S5Operator(
             operator_id="b1.cross_rmw_roundtrip_node_info",
             family="S5.B1",
             target_id=WIRE_CDR_INTEROP_TARGET,
@@ -799,6 +817,24 @@ def _materialize_composed_spec(
     return [{"bytes": p, "submessage_kind": "DATA_FRAG", "seq_num": seq, "delay_ms": 8.0} for p in pkts]
 
 
+S5_BFS_PRIMITIVES: tuple[tuple[str, str], ...] = (
+    ("l2:data_frag_split", "S5.B5"),
+    ("l2:data_frag_ooo_gap", "S5.B5"),
+    ("l2:data_frag_conflict", "S5.B5"),
+    ("l2:data_frag_burst", "S5.B5"),
+    ("l2:inline_qos", "S5.B4"),
+    ("l3:tamper_u32", "S5.B2"),
+    ("l3:truncate", "S5.B2"),
+    ("l3:prepend_dheader", "S5.B1"),
+    ("l3:flip_bytes", "S5.B2"),
+    ("l3:append_garbage", "S5.B2"),
+    ("encap:0000", "S5.B1"),
+    ("encap:0007", "S5.B1"),
+    ("encap:0009", "S5.B1"),
+    ("encap:000b", "S5.B1"),
+)
+
+
 def generate_evolved_case(
     rng: random.Random,
     *,
@@ -807,8 +843,10 @@ def generate_evolved_case(
     seed: int = 0,
     msg_type_override: str | None = None,
     rmw_override: str | None = None,
+    bfs_ops: Sequence[str] | None = None,
+    depth_override: int | None = None,
 ) -> dict[str, Any]:
-    """Deterministically synthesize a Depth-2+ 3-layer composed S5 fuzz case (non-overlapping SN)."""
+    """Deterministically synthesize a Depth-2/3 3-layer composed S5 fuzz case (non-overlapping SN)."""
     complex_msgs = (
         "ParameterEvent",
         "DiagnosticArray",
@@ -819,32 +857,52 @@ def generate_evolved_case(
         "UInt8MultiArray",
         "String",
     )
-    msg_type = msg_type_override if msg_type_override is not None else rng.choice(complex_msgs)
+    msg_type = msg_type_override if msg_type_override is not None else complex_msgs[evolution_index % len(complex_msgs)]
     rmw = rmw_override if rmw_override is not None else rmws[evolution_index % len(rmws)]
-    reliability = "best_effort" if msg_type_override is not None else rng.choice(["reliable", "reliable", "best_effort"])
+    reliability = "reliable" if msg_type_override is None else "reliable"
 
-    submsg_mode = rng.choice([
-        "data",
-        "data_frag_split",
-        "data_frag_ooo_gap",
-        "data_frag_conflict",
-        "data_frag_burst",
-    ])
-    transform = rng.choice([
-        "tamper_u32",
-        "truncate",
-        "prepend_dheader",
-        "flip_bytes",
-        "append_garbage",
-    ])
-    encap_choice = rng.choice([
-        None,
-        ENCAP_CDR_BE.hex(),
-        ENCAP_CDR2_LE.hex(),
-        ENCAP_D_CDR2_LE.hex(),
-        ENCAP_PL_CDR2_LE.hex(),
-    ])
-    add_iqos = rng.random() < 0.35
+    if bfs_ops:
+        submsg_mode = "data"
+        transform = "identity"
+        encap_choice: str | None = None
+        add_iqos = False
+        for tok in bfs_ops:
+            t = str(tok)
+            if t == "l2:inline_qos":
+                add_iqos = True
+            elif t.startswith("l2:"):
+                submsg_mode = t.split(":", 1)[1]
+            elif t.startswith("l3:"):
+                transform = t.split(":", 1)[1]
+            elif t.startswith("encap:"):
+                encap_choice = t.split(":", 1)[1]
+        if transform == "identity" and encap_choice is None and submsg_mode == "data":
+            transform = "tamper_u32"
+        depth_val = int(depth_override or len(bfs_ops))
+    else:
+        submsg_mode = rng.choice([
+            "data",
+            "data_frag_split",
+            "data_frag_ooo_gap",
+            "data_frag_conflict",
+            "data_frag_burst",
+        ])
+        transform = rng.choice([
+            "tamper_u32",
+            "truncate",
+            "prepend_dheader",
+            "flip_bytes",
+            "append_garbage",
+        ])
+        encap_choice = rng.choice([
+            None,
+            ENCAP_CDR_BE.hex(),
+            ENCAP_CDR2_LE.hex(),
+            ENCAP_D_CDR2_LE.hex(),
+            ENCAP_PL_CDR2_LE.hex(),
+        ])
+        add_iqos = rng.random() < 0.35
+        depth_val = 2
 
     l2: dict[str, Any] = {
         "submsg_mode": submsg_mode,
@@ -899,7 +957,7 @@ def generate_evolved_case(
 
     family = "S5.B5" if submsg_mode != "data" else ("S5.B1" if encap_choice else "S5.B2")
     return {
-        "depth": 2,
+        "depth": depth_val,
         "operator_id": "composed.depth2",
         "operator_chain": op_chain,
         "family": family,
@@ -981,6 +1039,16 @@ def materialize_wire_packets(
     if op == "b1.fieldtype_8b_align_corrupt":
         cdr = _build_field_type_cdr(17, 100, 255, b"MISALIGNED", misalign_8b=True)[:-6]
         return _one(build_rtps_data_packet(template, seq_num=seq, encapsulation_kind=ENCAP_CDR_LE, cdr_payload=cdr, pad_to_4=False))
+
+    if op == "b1.encap_xcdr2_uint8array":
+        cdr = bytes(template.cdr_payload) + (b"\xfe" * 32)
+        return _one(build_rtps_data_packet(template, seq_num=seq, encapsulation_kind=ENCAP_CDR2_LE, cdr_payload=cdr))
+
+    if op == "b1.encap_dcdr2_fieldtype_corrupt":
+        buf = bytearray(template.cdr_payload or _build_field_type_cdr(17, 100, 255, b"DCDR2_FT"))
+        if buf:
+            buf[0] ^= 0xFF
+        return _one(build_rtps_data_packet(template, seq_num=seq, encapsulation_kind=ENCAP_D_CDR2_LE, cdr_payload=bytes(buf)))
 
     if op in (
         "b1.cross_rmw_roundtrip_node_info",

@@ -419,17 +419,155 @@ def _materialize_s3_composed(
     return out
 
 
+S3_BFS_PRIMITIVES: tuple[tuple[str, str], ...] = (
+    ("heartbeat_wrap", "S3.B1"),
+    ("acknack_bounds", "S3.B1"),
+    ("nack_frag_bounds", "S3.B1"),
+    ("gap_evict", "S3.B4"),
+    ("data_frag_incomplete", "S3.B4"),
+    ("heartbeat_frag", "S3.B4"),
+    ("data_same_sn", "S3.B4"),
+)
+
+
+def _s3_step_from_primitive(prim: str, rng: random.Random) -> tuple[dict[str, Any], list[str], str]:
+    if prim == "acknack_bounds":
+        return (
+            {
+                "kind": "acknack",
+                "bitmap_base": rng.choice([-1, 0, 1, 0x7FFFFFFF]),
+                "num_bits": rng.choice([0, 64, 257, 0xFFFFFFFF]),
+                "bitmap_words": [0xFFFFFFFF],
+                "include_count": True,
+                "delay_ms": 10.0,
+            },
+            ["S3.B1.acknack_bitmap_bounds"],
+            "writer",
+        )
+    if prim == "nack_frag_bounds":
+        return (
+            {
+                "kind": "nack_frag",
+                "writer_sn": rng.choice([0, 1, 2, 0x7FFFFFFF]),
+                "bitmap_base": rng.choice([0, 1, 0xFFFFFFFF]),
+                "num_bits": rng.choice([0, 64, 257, 0xFFFFFFFF]),
+                "bitmap_words": [0xFFFFFFFF],
+                "include_count": True,
+                "delay_ms": 10.0,
+            },
+            ["S3.B1.nack_frag_malformed"],
+            "writer",
+        )
+    if prim == "data_frag_incomplete":
+        return (
+            {
+                "kind": "data_frag_incomplete",
+                "sn_delta": rng.choice([1, 2, 4]),
+                "frag_start": 1,
+                "frag_count": 1,
+                "frag_size": 64,
+                "sample_size": 256,
+                "delay_ms": 10.0,
+            },
+            ["S3.B4.frag_gap_hb_eviction"],
+            "reader",
+        )
+    if prim == "gap_evict":
+        return (
+            {
+                "kind": "gap",
+                "gap_start": rng.choice([1, 2, 10]),
+                "bitmap_base": rng.choice([2, 8, 50]),
+                "num_bits": rng.choice([0, 16, 64]),
+                "bitmap_words": [0xFFFFFFFF],
+                "delay_ms": 10.0,
+            },
+            ["S3.B1.gap_bitmap_bounds"],
+            "reader",
+        )
+    if prim == "heartbeat_frag":
+        return (
+            {
+                "kind": "heartbeat_frag",
+                "writer_sn": rng.choice([1, 2, 4]),
+                "last_frag": rng.choice([0, 4, 0xFFFFFFFF]),
+                "count": 1,
+                "delay_ms": 10.0,
+            },
+            ["S3.B4.frag_gap_hb_eviction"],
+            "reader",
+        )
+    if prim == "data_same_sn":
+        return (
+            {"kind": "data_same_sn", "sn_delta": rng.choice([1, 2]), "delay_ms": 10.0},
+            ["S3.B4.keep_last_frag_eviction"],
+            "reader",
+        )
+    return (
+        {
+            "kind": "heartbeat",
+            "first_sn": rng.choice([0x7FFFFFFF, 1]),
+            "last_sn": rng.choice([-1, 0x7FFFFFFF]),
+            "count": 0x7FFFFFFF,
+            "flags": 0x05,
+            "delay_ms": 10.0,
+        },
+        ["S3.B1.heartbeat_sn_count_bounds"],
+        "reader",
+    )
+
+
 def generate_s3_evolved_case(
     rng: random.Random,
     *,
     evolution_index: int,
     rmws: list[str],
     seed: int = 0,
+    bfs_ops: Sequence[str] | None = None,
+    rmw_override: str | None = None,
+    depth_override: int | None = None,
 ) -> dict[str, Any]:
-    """Deterministically synthesize a Depth-2+ multi-step RTPS control sequence."""
-    rmw = rmws[evolution_index % len(rmws)]
+    """Deterministically synthesize a Depth-2/3 multi-step RTPS control sequence."""
+    rmw = str(rmw_override) if rmw_override else rmws[evolution_index % len(rmws)]
     history = rng.choice(["keep_last", "keep_last", "keep_all"])
-    depth = rng.choice([1, 4, 16]) if history == "keep_last" else 16
+    depth_q = rng.choice([1, 4, 16]) if history == "keep_last" else 16
+
+    if bfs_ops:
+        steps: list[dict[str, Any]] = []
+        caps: list[str] = []
+        dirs: set[str] = set()
+        for prim in bfs_ops:
+            st, st_caps, st_dir = _s3_step_from_primitive(str(prim), rng)
+            steps.append(st)
+            caps.extend(st_caps)
+            dirs.add(st_dir)
+        direction = "both" if len(dirs) > 1 else (next(iter(dirs)) if dirs else "reader")
+        depth_val = int(depth_override or len(bfs_ops))
+        chain = "s3.bfs." + "+".join(str(p) for p in bfs_ops)
+        return {
+            "depth": depth_val,
+            "operator_id": "s3.composed.depth2",
+            "operator_chain": chain,
+            "family": "S3.B4" if any(s["kind"] in ("data_frag_incomplete", "heartbeat_frag", "data_same_sn") for s in steps) else "S3.B1",
+            "capabilities": sorted(set(caps)),
+            "target_id": DELIVERY_CONTROL_SM_TARGET,
+            "target_direction": direction,
+            "rmw": rmw,
+            "reliability": "reliable",
+            "durability": "volatile",
+            "history": history,
+            "depth_qos": depth_q,
+            "seed_count": 2,
+            "seed_payload_bytes": 70000 if any(s["kind"] == "nack_frag" for s in steps) else 0,
+            "seed": seed,
+            "mutation_spec": {
+                "operator_id": "s3.composed.depth2",
+                "seq_offset": 25,
+                "steps": steps,
+            },
+        }
+
+    depth = depth_q
     direction = rng.choice(["reader", "writer", "both"])
 
     n_steps = rng.randint(2, 4)

@@ -17,8 +17,11 @@ import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from r2f.core.triage import _canonical_root_cause_bucket
+
 
 PIPELINE_AUDIT_SCHEMA = "r2f.pipeline-completeness-audit/v1"
+DISCOVERY_CURVE_SCHEMA = "r2f.discovery-curve/v1"
 
 
 def _load_json(path: str | Path | None) -> dict[str, Any]:
@@ -65,6 +68,8 @@ def _audit_single_module(cycle_entry: Mapping[str, Any], *, execute: bool) -> di
     cases = list(report.get("cases") or report.get("results") or [])
     rmw_counts: dict[str, int] = {}
     depth1_count = 0
+    depth2_count = 0
+    depth3_plus_count = 0
     depth2_plus_count = 0
     turbo_batched_count = 0
     unique_operators: set[str] = set()
@@ -96,7 +101,11 @@ def _audit_single_module(cycle_entry: Mapping[str, Any], *, execute: bool) -> di
         depth = int(c.get("depth") or c.get("mutation_depth") or 1)
         if depth <= 1:
             depth1_count += 1
+        elif depth == 2:
+            depth2_count += 1
+            depth2_plus_count += 1
         else:
+            depth3_plus_count += 1
             depth2_plus_count += 1
         if c.get("turbo_batched"):
             turbo_batched_count += 1
@@ -316,6 +325,8 @@ def _audit_single_module(cycle_entry: Mapping[str, Any], *, execute: bool) -> di
         },
         "stage_4_mutation": {
             "depth1_bfs_cases": depth1_count,
+            "depth2_bfs_cases": depth2_count,
+            "depth3_plus_bfs_cases": depth3_plus_count,
             "depth2_plus_combo_cases": depth2_plus_count,
             "turbo_batched_cases": turbo_batched_count,
             "unique_operators": len(unique_operators),
@@ -359,6 +370,7 @@ def build_pipeline_audit(
     total_executed = 0
     total_d1 = 0
     total_d2 = 0
+    total_d3 = 0
     total_pre_passed = 0
     total_pre_failed = 0
     total_leaks = 0
@@ -373,6 +385,7 @@ def build_pipeline_audit(
         total_executed += mod_audit["stage_2_input"]["executed_cases"]
         total_d1 += mod_audit["stage_4_mutation"]["depth1_bfs_cases"]
         total_d2 += mod_audit["stage_4_mutation"]["depth2_plus_combo_cases"]
+        total_d3 += mod_audit["stage_4_mutation"]["depth3_plus_bfs_cases"]
         total_pre_passed += mod_audit["stage_3_precondition"]["passed"]
         total_pre_failed += mod_audit["stage_3_precondition"]["failed_inconclusive"]
         total_leaks += mod_audit["stage_3_precondition"]["inconclusive_candidate_leaks"]
@@ -391,6 +404,7 @@ def build_pipeline_audit(
             "executed_cases": total_executed,
             "depth1_bfs_cases": total_d1,
             "depth2_plus_combo_cases": total_d2,
+            "depth3_plus_bfs_cases": total_d3,
             "precondition_passed": total_pre_passed,
             "precondition_failed_inconclusive": total_pre_failed,
             "precondition_pass_rate_pct": (
@@ -461,3 +475,138 @@ def render_pipeline_audit_markdown(audit: Mapping[str, Any]) -> str:
         )
     lines.append("")
     return "\n".join(lines)
+
+
+def build_discovery_curve(
+    module_cycles: Sequence[Mapping[str, Any]],
+    *,
+    execute: bool,
+    wall_elapsed_sec: float | None = None,
+    parallel_workers: int = 1,
+) -> dict[str, Any]:
+    """Build a time-indexed discovery saturation curve across all suite modules.
+
+    Uses per-case ``campaign_elapsed_sec`` timestamps (falling back to linear
+    interpolation when reading legacy reports) and canonical cross-RMW root-cause
+    keys so ``R(t)`` directly tracks deduplicated independent root causes over time.
+    """
+    if not execute:
+        return {
+            "schema": DISCOVERY_CURVE_SCHEMA,
+            "execute": False,
+            "parallel_workers": int(parallel_workers),
+            "wall_elapsed_sec": float(wall_elapsed_sec or 0.0),
+            "total_cases": 0,
+            "total_deduplicated_root_causes": 0,
+            "time_to_first_rc_sec": None,
+            "time_to_last_rc_sec": None,
+            "by_depth_first_discovery": {"d1": 0, "d2": 0, "d3_plus": 0},
+            "first_discovery_events": [],
+            "time_series": [],
+        }
+
+    case_events: list[dict[str, Any]] = []
+    cumulative_offset = 0.0
+    for entry in module_cycles:
+        mid = str(entry["module_id"])
+        out_dir = Path(str(entry["output_dir"]))
+        rep = _load_json(out_dir / "report.json")
+        cases = list(rep.get("cases") or rep.get("results") or [])
+        mod_elapsed = float(rep.get("elapsed_sec") or 0.0)
+        n_cases = len(cases)
+        # In serial mode, offset each module by prior modules' elapsed time; in parallel mode, use module-local elapsed
+        base_off = cumulative_offset if int(parallel_workers) <= 1 else 0.0
+
+        for idx, c in enumerate(cases):
+            if not isinstance(c, Mapping):
+                continue
+            local_t = c.get("campaign_elapsed_sec")
+            if local_t is None:
+                local_t = round(mod_elapsed * ((idx + 1) / max(1, n_cases)), 4) if mod_elapsed > 0 else float(idx)
+            t_abs = round(base_off + float(local_t), 4)
+            depth = int(c.get("depth") or c.get("mutation_depth") or 1)
+            verdict = c.get("verdict") if isinstance(c.get("verdict"), Mapping) else {}
+            is_cand = verdict.get("verdict") == "anomaly" and bool(verdict.get("candidate_eligible"))
+            rc_key = None
+            canon_bucket = None
+            rule_id = verdict.get("rule_id")
+            if is_cand:
+                ck = verdict.get("candidate_key") if isinstance(verdict.get("candidate_key"), Mapping) else {}
+                fb = str(ck.get("failure_bucket") or verdict.get("failure_bucket") or "unknown")
+                rmw = str(c.get("rmw") or "unknown")
+                scope_tag, canon_bucket = _canonical_root_cause_bucket(mid, rmw, str(rule_id or "unknown"), fb)
+                rc_key = f"{mid}|{scope_tag}|{rule_id}|{canon_bucket}"
+
+            case_events.append({
+                "elapsed_sec": t_abs,
+                "module_id": mid,
+                "case_index": int(c.get("case_index", idx)),
+                "depth": depth,
+                "rmw": str(c.get("rmw") or "unknown"),
+                "operator_chain": str(c.get("operator_chain") or c.get("operator_id") or ""),
+                "rule_id": rule_id,
+                "canonical_bucket": canon_bucket,
+                "root_cause_key": rc_key,
+            })
+
+        cumulative_offset += mod_elapsed
+
+    case_events.sort(key=lambda e: (e["elapsed_sec"], e["module_id"], e["case_index"]))
+
+    seen_rc: set[str] = set()
+    first_events: list[dict[str, Any]] = []
+    time_series: list[dict[str, Any]] = []
+    by_depth = {"d1": 0, "d2": 0, "d3_plus": 0}
+
+    for n_so_far, ev in enumerate(case_events, start=1):
+        rc_key = ev["root_cause_key"]
+        if rc_key and rc_key not in seen_rc:
+            seen_rc.add(rc_key)
+            d = ev["depth"]
+            d_lbl = "d1" if d <= 1 else ("d2" if d == 2 else "d3_plus")
+            by_depth[d_lbl] += 1
+            first_events.append({
+                "order": len(first_events) + 1,
+                "elapsed_sec": ev["elapsed_sec"],
+                "cumulative_cases": n_so_far,
+                "module_id": ev["module_id"],
+                "rmw": ev["rmw"],
+                "depth": d,
+                "operator_chain": ev["operator_chain"],
+                "rule_id": ev["rule_id"],
+                "canonical_bucket": ev["canonical_bucket"],
+                "root_cause_key": rc_key,
+            })
+            time_series.append({
+                "elapsed_sec": ev["elapsed_sec"],
+                "cumulative_cases": n_so_far,
+                "cumulative_root_causes": len(seen_rc),
+                "by_depth": dict(by_depth),
+            })
+
+    if case_events:
+        final_t = round(float(wall_elapsed_sec) if wall_elapsed_sec is not None else case_events[-1]["elapsed_sec"], 4)
+        if not time_series or time_series[-1]["cumulative_cases"] != len(case_events):
+            time_series.append({
+                "elapsed_sec": final_t,
+                "cumulative_cases": len(case_events),
+                "cumulative_root_causes": len(seen_rc),
+                "by_depth": dict(by_depth),
+            })
+
+    return {
+        "schema": DISCOVERY_CURVE_SCHEMA,
+        "execute": True,
+        "parallel_workers": int(parallel_workers),
+        "wall_elapsed_sec": round(
+            float(wall_elapsed_sec) if wall_elapsed_sec is not None else (case_events[-1]["elapsed_sec"] if case_events else 0.0),
+            4,
+        ),
+        "total_cases": len(case_events),
+        "total_deduplicated_root_causes": len(seen_rc),
+        "time_to_first_rc_sec": first_events[0]["elapsed_sec"] if first_events else None,
+        "time_to_last_rc_sec": first_events[-1]["elapsed_sec"] if first_events else None,
+        "by_depth_first_discovery": by_depth,
+        "first_discovery_events": first_events,
+        "time_series": time_series,
+    }

@@ -18,6 +18,33 @@ RSS_SPIKE_THRESHOLD_KB = 65536  # >= 64 MiB single-case RSS surge
 FD_SPIKE_THRESHOLD = 32
 
 
+def _is_benign_valid_data_replaces_incomplete_frag(facts: Mapping[str, Any]) -> bool:
+    """Return True when a clean full DATA safely replaces an incomplete DATA_FRAG on same SN.
+
+    Under ``b5.frag_data_and_frag_same_sn``, we inject an incomplete DATA_FRAG followed by
+    a valid full DATA carrying ``'COLLIDE_DATA_SAME_SN'`` on the same writerSN.
+    Fast DDS exhibits a real defect (delivering truncated/uninitialized ``'EEEE...\\x02'``
+    and hanging permanently -> ``S5-VULN-4``), whereas Cyclone DDS cleanly discards the
+    incomplete fragments and delivers the valid ``'COLLIDE_DATA_SAME_SN'`` payload with
+    zero corruption and healthy post-mutation probes.
+    """
+    if str(facts.get("operator_id") or "") != "b5.frag_data_and_frag_same_sn":
+        return False
+    if int(facts.get("corrupt_delivery_count", 0)) > 0 or int(facts.get("bound_violation_count", 0)) > 0:
+        return False
+    if facts.get("subscriber_timed_out") or not facts.get("health_probe_passed"):
+        return False
+    deliveries = facts.get("injected_deliveries") or []
+    if not deliveries:
+        return False
+    return all(
+        isinstance(d, Mapping)
+        and d.get("value") == "COLLIDE_DATA_SAME_SN"
+        and not d.get("bound_violated")
+        for d in deliveries
+    )
+
+
 def _describe_malformed_delivery(facts: Mapping[str, Any]) -> str:
     deliveries = facts.get("injected_deliveries") or []
     first = deliveries[0] if deliveries else {}
@@ -269,6 +296,22 @@ class S5Oracle:
 
         # 6. Malformed / invalid wire payload accepted and delivered to ROS callback
         if facts.get("expect_invalid") and int(facts.get("injected_delivery_count", 0)) > 0:
+            if _is_benign_valid_data_replaces_incomplete_frag(facts):
+                return {
+                    "verdict": "pass",
+                    "candidate_eligible": False,
+                    "rule_id": None,
+                    "expected_protocol_behavior": "valid_data_replaces_incomplete_frag",
+                    "target_id": target_id,
+                    "operator_id": operator_id,
+                    "family": family,
+                    "rmw": rmw,
+                    "outcome_class": "clean_data_recovery_health_ok",
+                    "reason": (
+                        f"Clean full DATA ('COLLIDE_DATA_SAME_SN') safely replaced incomplete DATA_FRAG "
+                        f"on {rmw} with zero corruption and healthy probes."
+                    ),
+                }
             verdict = {
                 "verdict": "anomaly",
                 "candidate_eligible": True,

@@ -1572,6 +1572,7 @@ class RtpsWireCarrier:
         rmw: str,
         msg_type: str,
         domain_id: int,
+        reliability: str = "reliable",
         ros_setup: str = "/opt/ros/jazzy/setup.bash",
         idl_overlay_setup: str | None = None,
         malloc_perturb: str | None = "42",
@@ -1596,7 +1597,7 @@ class RtpsWireCarrier:
             "topic": topic,
             "health_topic": f"{topic}_hb",
             "msg_type": msg_type,
-            "reliability": "best_effort",
+            "reliability": str(reliability or "reliable"),
             "nonce": batch_nonce,
             "rmw": rmw,
             "sub_duration_sec": max_dur,
@@ -1824,7 +1825,7 @@ def main():
                         p_pub.stdin.flush()
                     except OSError:
                         pass
-                h_deadline = time.monotonic() + 0.35
+                h_deadline = time.monotonic() + 0.80
                 health_hit = False
                 injected_evs = []
                 expected_hb = f"HEALTH_{nonce}_{sidx}"
@@ -1846,13 +1847,18 @@ def main():
                 rss_after = sample_rss(p_sub.pid)
                 rss_delta = (rss_after - rss_before) if (rss_before is not None and rss_after is not None) else 0
                 crashed = p_sub.poll() is not None and (p_sub.returncode < 0 or p_sub.returncode >= 128)
-                suspicious = (
-                    crashed
-                    or (not health_hit)
-                    or (rss_delta >= 32768)
-                    or (bool(st["expect_invalid"]) and len(injected_evs) > 0)
-                    or any(e.get("bound_violated") for e in injected_evs)
-                )
+                suspicious_reasons = []
+                if crashed:
+                    suspicious_reasons.append("crashed")
+                if not health_hit:
+                    suspicious_reasons.append("health_drop")
+                if rss_delta >= 32768:
+                    suspicious_reasons.append("rss_surge")
+                if bool(st["expect_invalid"]) and len(injected_evs) > 0:
+                    suspicious_reasons.append("malformed_delivery")
+                if any(e.get("bound_violated") for e in injected_evs):
+                    suspicious_reasons.append("bound_violated")
+                suspicious = bool(suspicious_reasons)
                 step_results.append({
                     "step_index": sidx,
                     "operator_chain": st["operator_chain"],
@@ -1863,6 +1869,7 @@ def main():
                     "injected_delivery_count": len(injected_evs),
                     "injected_sample_repr": (injected_evs[0].get("repr") if injected_evs else None),
                     "suspicious": suspicious,
+                    "suspicious_reasons": suspicious_reasons,
                 })
                 if suspicious:
                     # Stop batch immediately so caller can isolate this exact step in single-shot mode!

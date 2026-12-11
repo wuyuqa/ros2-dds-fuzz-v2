@@ -624,25 +624,38 @@ def generate_s4_evolved_case(
     case_index: int,
     rmws: list[str],
     seed_pool: list[dict[str, Any]],
+    chosen_op_ids: Sequence[str] | None = None,
+    rmw_override: str | None = None,
 ) -> dict[str, Any]:
     """Synthesize a Depth-2 or Depth-3 compositional XTypes discovery + TypeLookup + GetTypeDescription case."""
-    depth = rng.choice([2, 2, 3])
     op_ids = sorted(S4_OPERATORS.keys())
-    if seed_pool and rng.random() < 0.65:
-        parent = rng.choice(seed_pool)
-        first_id = str(parent.get("operator_id") or rng.choice(op_ids))
-        if first_id not in S4_OPERATORS:
-            first_id = rng.choice(op_ids)
-        rmw = str(parent.get("rmw") or rng.choice(rmws))
+    if chosen_op_ids:
+        chosen_ids = [oid for oid in chosen_op_ids if oid in S4_OPERATORS][:3]
+        if len(chosen_ids) < 2:
+            for oid in op_ids:
+                if oid not in chosen_ids:
+                    chosen_ids.append(oid)
+                if len(chosen_ids) >= 2:
+                    break
+        depth = len(chosen_ids)
+        rmw = str(rmw_override) if rmw_override else rmws[case_index % len(rmws)]
     else:
-        first_id = rng.choice(op_ids)
-        rmw = rng.choice(rmws)
+        depth = rng.choice([2, 2, 3])
+        if seed_pool and rng.random() < 0.65:
+            parent = rng.choice(seed_pool)
+            first_id = str(parent.get("operator_id") or rng.choice(op_ids))
+            if first_id not in S4_OPERATORS:
+                first_id = rng.choice(op_ids)
+            rmw = str(rmw_override or parent.get("rmw") or rng.choice(rmws))
+        else:
+            first_id = rng.choice(op_ids)
+            rmw = str(rmw_override) if rmw_override else rng.choice(rmws)
 
-    chosen_ids = [first_id]
-    while len(chosen_ids) < depth:
-        nxt = rng.choice(op_ids)
-        if nxt not in chosen_ids:
-            chosen_ids.append(nxt)
+        chosen_ids = [first_id]
+        while len(chosen_ids) < depth:
+            nxt = rng.choice(op_ids)
+            if nxt not in chosen_ids:
+                chosen_ids.append(nxt)
 
     chosen_ops = [S4_OPERATORS[oid] for oid in chosen_ids]
     chain = "+".join(chosen_ids)

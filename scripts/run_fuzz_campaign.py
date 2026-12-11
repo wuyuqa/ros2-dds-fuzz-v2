@@ -11,6 +11,7 @@ Planning-only (no ``--execute``) performs exactly one cycle and stops; a plan is
 not execution evidence and never satisfies the stop condition.
 """
 import argparse
+import concurrent.futures
 import json
 import math
 import os
@@ -30,6 +31,7 @@ from r2f.campaign.runner import (RUNTIME_BOUNDARIES, run_exploratory_cycle,
 from r2f.campaign.scheduler import ExploratoryScheduler
 from r2f.campaign.sut_support import policy_from as candidate_policy
 from r2f.core.pipeline_audit import (
+    build_discovery_curve,
     build_pipeline_audit,
     render_pipeline_audit_markdown,
 )
@@ -103,6 +105,10 @@ def main(argv=None):
                         help="cumulative selected-input cap across cycles")
     parser.add_argument("--max-wall-seconds", type=float,
                         help="cooperative wall-clock cap; checked before new runtime dispatches")
+    parser.add_argument("--time-budget", type=float,
+                        help="pure time-driven long-fuzz budget in seconds: unlocks max_inputs caps on continuous profiles so Depth-2/3 BFS consumes full budget")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="cross-module parallel worker count for unified suite (1..4, default 1; strictly disjoint ROS_DOMAIN_ID buckets)")
     parser.add_argument("--confirm-repeats", type=int,
                         help="deprecated inline repeat count; only 0 is accepted; use canonical replay")
     parser.add_argument("--stop-on-candidate", action="store_true",
@@ -126,6 +132,18 @@ def main(argv=None):
     if args.max_wall_seconds is not None and (not math.isfinite(args.max_wall_seconds)
                                                or args.max_wall_seconds <= 0):
         parser.error("--max-wall-seconds must be finite and positive")
+    if args.time_budget is not None and (not math.isfinite(args.time_budget)
+                                         or args.time_budget <= 0):
+        parser.error("--time-budget must be finite and positive")
+    if args.workers < 1 or args.workers > 4:
+        parser.error("--workers must be between 1 and 4")
+
+    effective_wall_seconds = (
+        float(args.time_budget)
+        if args.time_budget is not None
+        else (float(args.max_wall_seconds) if args.max_wall_seconds is not None else None)
+    )
+    time_budget_mode = args.time_budget is not None
 
     profile = json.loads(args.exploratory_profile.read_text())
     if profile.get("allow_dirty_explore") or (
@@ -144,16 +162,12 @@ def main(argv=None):
         campaign_id = "fuzz-" + uuid.uuid4().hex
         suite_started = time.monotonic()
         suite_deadline = (
-            None if args.max_wall_seconds is None else (suite_started + float(args.max_wall_seconds))
+            None if effective_wall_seconds is None else (suite_started + float(effective_wall_seconds))
         )
 
         module_entries = list(profile.get("modules") or [])
-        module_cycles = []
-        module_tax_reports = {}
-        global_formal_candidates = []
-        global_diff_candidates = []
-        total_selected = 0
-        total_formal_root_causes = 0
+        n_mods = max(1, len(module_entries))
+        workers = min(int(args.workers), n_mods) if args.execute else 1
 
         dispatch_table = {
             "s1": (is_s1_disc_profile, run_s1_disc_cycle),
@@ -165,9 +179,14 @@ def main(argv=None):
             "s8": (is_s8_profile, run_s8_cycle),
         }
 
+        # Pre-validate all module specs & compute strict disjoint domain buckets when workers > 1
+        total_weight = sum(float(m.get("max_seconds") or 180.0) for m in module_entries) or float(n_mods)
+        bucket_span = max(8, min(18, 128 // n_mods)) if int(args.workers) > 1 else None
+        prepared_jobs: list[dict] = []
+        domain_buckets: dict[str, dict] = {}
+        resume_root = args.resume_from.resolve() if (args.resume_from is not None and args.resume_from.is_dir()) else None
+
         for idx, mod_spec in enumerate(module_entries):
-            if suite_deadline is not None and args.execute and time.monotonic() >= suite_deadline:
-                break
             mid = str(mod_spec["module_id"])
             if mid not in dispatch_table:
                 parser.error(f"unsupported module_id in unified suite: {mid}")
@@ -179,34 +198,116 @@ def main(argv=None):
             if not checker(sub_profile):
                 parser.error(f"profile {sub_profile_path} does not match module {mid}")
 
-            mod_max_inputs = mod_spec.get("max_inputs")
-            if args.max_total_inputs is not None:
-                per_mod_cap = max(1, int(args.max_total_inputs) // max(1, len(module_entries)))
-                mod_max_inputs = per_mod_cap if mod_max_inputs is None else min(int(mod_max_inputs), per_mod_cap)
+            if time_budget_mode and args.max_total_inputs is None:
+                # Unlock profile max_inputs so continuous Depth-2/3 BFS runs for full time budget
+                mod_max_inputs = 0
+            else:
+                mod_max_inputs = mod_spec.get("max_inputs")
+                if args.max_total_inputs is not None:
+                    per_mod_cap = max(1, int(args.max_total_inputs) // n_mods)
+                    mod_max_inputs = per_mod_cap if mod_max_inputs is None else min(int(mod_max_inputs), per_mod_cap)
 
             mod_max_sec = mod_spec.get("max_seconds")
-            if suite_deadline is not None:
-                rem_sec = max(1.0, suite_deadline - time.monotonic())
-                per_mod_sec = max(1.0, float(args.max_wall_seconds) / max(1, len(module_entries)))
-                target_sec = min(rem_sec, per_mod_sec)
-                mod_max_sec = target_sec if mod_max_sec is None else min(float(mod_max_sec), target_sec)
+            if effective_wall_seconds is not None:
+                weight = float(mod_spec.get("max_seconds") or 180.0)
+                scaled_total = float(effective_wall_seconds) * float(workers)
+                alloc_sec = max(5.0, scaled_total * (weight / total_weight))
+                if time_budget_mode:
+                    mod_max_sec = min(float(effective_wall_seconds), alloc_sec)
+                else:
+                    mod_max_sec = alloc_sec if mod_max_sec is None else min(float(mod_max_sec), alloc_sec)
 
             sub_out = root / f"module-{mid}" / "cycle-0000"
-            sub_dom = int(args.domain_id) + int(mod_spec.get("domain_offset", idx * 20))
-            res = runner_fn(
-                sub_out,
-                profile=sub_profile,
-                cycle_id=f"{args.cycle_id}_{mid}",
-                run_id=f"{campaign_id}.{mid}.0000",
+            if bucket_span is not None:
+                sub_dom = 100 + idx * bucket_span
+                domain_buckets[mid] = {"start": sub_dom, "end": sub_dom + bucket_span - 1, "pool_size": bucket_span}
+            else:
+                sub_dom = int(args.domain_id) + int(mod_spec.get("domain_offset", idx * 20))
+                domain_buckets[mid] = {"start": sub_dom, "pool_size": None}
+
+            mod_resume = None
+            if resume_root is not None:
+                cand_ckpt = resume_root / f"module-{mid}" / "cycle-0000" / "checkpoint.json"
+                if cand_ckpt.is_file():
+                    mod_resume = cand_ckpt
+
+            prepared_jobs.append({
+                "idx": idx,
+                "mid": mid,
+                "sub_profile": sub_profile,
+                "runner_fn": runner_fn,
+                "sub_out": sub_out,
+                "sub_dom": sub_dom,
+                "domain_pool_size": bucket_span,
+                "mod_max_inputs": mod_max_inputs,
+                "mod_max_sec": mod_max_sec,
+                "mod_resume": mod_resume,
+            })
+
+        def _exec_mod_job(job: dict) -> tuple[int, dict]:
+            mod_sec = job["mod_max_sec"]
+            if suite_deadline is not None and args.execute:
+                rem_sec = suite_deadline - time.monotonic()
+                if rem_sec <= 1.0:
+                    return job["idx"], {"_skipped_deadline": True, "job": job}
+                mod_sec = rem_sec if mod_sec is None else min(float(mod_sec), rem_sec)
+            res = job["runner_fn"](
+                job["sub_out"],
+                profile=job["sub_profile"],
+                cycle_id=f"{args.cycle_id}_{job['mid']}",
+                run_id=f"{campaign_id}.{job['mid']}.0000",
                 execute=args.execute,
-                domain_id=sub_dom,
+                domain_id=job["sub_dom"],
                 seed=0 if args.seed is None else args.seed,
-                max_inputs=mod_max_inputs,
-                max_seconds=mod_max_sec,
+                max_inputs=job["mod_max_inputs"],
+                max_seconds=mod_sec,
                 stop_on_candidate=bool(args.stop_on_candidate),
                 stop_on_anomaly=bool(args.stop_on_anomaly),
+                resume_from=job["mod_resume"],
                 source_manifest=source,
+                domain_pool_size=job["domain_pool_size"],
             )
+            return job["idx"], res
+
+        raw_job_results: dict[int, dict] = {}
+        if workers <= 1:
+            for job in prepared_jobs:
+                if suite_deadline is not None and args.execute and time.monotonic() >= suite_deadline:
+                    break
+                j_idx, j_res = _exec_mod_job(job)
+                if not j_res.get("_skipped_deadline"):
+                    raw_job_results[j_idx] = j_res
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                fut_map = {pool.submit(_exec_mod_job, job): job for job in prepared_jobs}
+                for fut in concurrent.futures.as_completed(fut_map):
+                    j_idx, j_res = fut.result()
+                    if not j_res.get("_skipped_deadline"):
+                        raw_job_results[j_idx] = j_res
+
+        module_cycles = []
+        module_tax_reports = {}
+        global_formal_candidates = []
+        global_diff_candidates = []
+        total_selected = 0
+        total_formal_root_causes = 0
+
+        # Preserve prior formal candidates on unified --resume-from for cumulative root-cause rollup
+        if resume_root is not None:
+            prior_cand_p = resume_root / "global_candidate_summary.json"
+            if prior_cand_p.is_file():
+                prior_cand = json.loads(prior_cand_p.read_text(encoding="utf-8"))
+                global_formal_candidates.extend(prior_cand.get("formal_candidates") or [])
+
+        for job in prepared_jobs:
+            idx = job["idx"]
+            if idx not in raw_job_results:
+                continue
+            mid = job["mid"]
+            sub_profile = job["sub_profile"]
+            sub_out = job["sub_out"]
+            res = raw_job_results[idx]
+
             total_selected += int(res["budget"]["selected"])
             total_formal_root_causes += int(res.get("formal_root_cause_count", 0))
 
@@ -235,6 +336,8 @@ def main(argv=None):
                 "candidate_ledger_path": res.get("candidate_ledger_path"),
                 "taxonomy_coverage_path": res.get("taxonomy_coverage_path"),
             })
+
+        suite_wall_elapsed = round(time.monotonic() - suite_started, 4)
 
         global_rollup = compute_global_taxonomy_rollup(
             module_tax_reports,
@@ -272,6 +375,15 @@ def main(argv=None):
         root_cause_summary_path = root / "global_root_cause_summary.json"
         _atomic_json(root_cause_summary_path, global_root_cause_summary)
 
+        discovery_curve = build_discovery_curve(
+            module_cycles,
+            execute=bool(args.execute),
+            wall_elapsed_sec=suite_wall_elapsed,
+            parallel_workers=workers,
+        )
+        discovery_curve_path = root / "discovery_curve.json"
+        _atomic_json(discovery_curve_path, discovery_curve)
+
         pipeline_audit = build_pipeline_audit(
             module_cycles,
             global_rollup,
@@ -298,6 +410,11 @@ def main(argv=None):
             "cycle_id": args.cycle_id,
             "source_manifest": source,
             "execute": bool(args.execute),
+            "workers": int(args.workers),
+            "effective_workers": workers,
+            "time_budget_mode": time_budget_mode,
+            "wall_elapsed_sec": suite_wall_elapsed,
+            "domain_buckets": domain_buckets,
             "status": "stopped",
             "stop_reason": suite_stop,
             "total_selected": total_selected,
@@ -310,6 +427,7 @@ def main(argv=None):
             "global_taxonomy_rollup_path": str(rollup_path),
             "global_candidate_summary_path": str(cand_summary_path),
             "global_root_cause_summary_path": str(root_cause_summary_path),
+            "discovery_curve_path": str(discovery_curve_path),
             "pipeline_audit_path": str(pipeline_audit_path),
             "pipeline_audit_md_path": str(pipeline_audit_md_path),
             "cycles": module_cycles,
@@ -320,346 +438,130 @@ def main(argv=None):
             key: summary[key]
             for key in (
                 "stop_reason",
+                "workers",
+                "wall_elapsed_sec",
                 "total_selected",
                 "formal_root_cause_count",
                 "deduplicated_root_cause_count",
                 "overall_pipeline_healthy",
                 "global_taxonomy_rollup",
                 "global_root_cause_summary_path",
+                "discovery_curve_path",
                 "pipeline_audit_path",
                 "output_root",
             )
         }, indent=2))
         return 0
 
-    if is_s2_profile(profile):
+    single_mod_dispatch = [
+        ("s2", is_s2_profile, run_s2_cycle),
+        ("s4", is_s4_profile, run_s4_cycle),
+        ("s6", is_s6_profile, run_s6_cycle),
+        ("s8", is_s8_profile, run_s8_cycle),
+        ("s1", is_s1_disc_profile, run_s1_disc_cycle),
+        ("s3", is_s3_profile, run_s3_cycle),
+        ("s5", is_s5_profile, run_s5_cycle),
+    ]
+    for mod_id, checker_fn, runner_fn in single_mod_dispatch:
+        if not checker_fn(profile):
+            continue
         root = args.output_root.resolve()
         if root.exists() and any(root.iterdir()):
             parser.error("output root must be new or empty: " + str(root))
         root.mkdir(parents=True, exist_ok=True)
         campaign_id = "fuzz-" + uuid.uuid4().hex
-        out = root / "cycle-0000"
-        result = run_s2_cycle(
-            out,
-            profile=profile,
-            cycle_id=args.cycle_id,
-            run_id=f"{campaign_id}.0000",
-            execute=args.execute,
-            domain_id=args.domain_id,
-            seed=0 if args.seed is None else args.seed,
-            max_inputs=args.max_total_inputs,
-            max_seconds=args.max_wall_seconds,
-            stop_on_candidate=bool(args.stop_on_candidate),
-            stop_on_anomaly=bool(args.stop_on_anomaly),
-            resume_from=args.resume_from,
-            source_manifest=source,
+        n_cycles = int(args.max_cycles) if args.execute else 1
+        started_single = time.monotonic()
+        deadline_single = (
+            None if effective_wall_seconds is None else (started_single + float(effective_wall_seconds))
         )
-        cycle = {
-            "index": 0,
-            "output_dir": str(out),
-            "run_id": result["run_id"],
-            "profile_id": result.get("profile_id"),
-            "module_id": "s2",
-            "stop_reason": result.get("stop_reason"),
-            "formal_root_cause_count": result.get("formal_root_cause_count", 0),
-            "provisional_count": result.get("provisional_count", 0),
-            "candidate_count": result.get("candidate_count", 0),
-            "differential_count": result.get("differential_count", 0),
-            "taxonomy_coverage": result.get("taxonomy_coverage"),
-            "abort": None,
-            "selected": result["budget"]["selected"],
-            "actual": result["budget"]["actual"],
-            "executed": result["budget"]["executed"],
-        }
-        summary = {
-            "schema": "r2f.fuzz-campaign-driver/v1",
-            "module_id": "s2",
-            "output_root": str(root),
-            "campaign_id": campaign_id,
-            "profile_id": profile.get("profile_id"),
-            "cycle_id": args.cycle_id,
-            "source_manifest": source,
-            "execute": bool(args.execute),
-            "status": "stopped",
-            "stop_reason": result.get("stop_reason"),
-            "total_selected": result["budget"]["selected"],
-            "formal_root_cause_count": result.get("formal_root_cause_count", 0),
-            "taxonomy_coverage": result.get("taxonomy_coverage"),
-            "taxonomy_coverage_path": result.get("taxonomy_coverage_path"),
-            "checkpoint_path": result.get("checkpoint_path"),
-            "cycles": [cycle],
-            "final_cycle": cycle,
-            "candidate_ledger_path": result.get("candidate_ledger_path"),
-        }
-        _atomic_json(root / "campaign-journal.json", summary)
-        print(json.dumps({key: summary[key] for key in
-                          ("stop_reason", "total_selected", "formal_root_cause_count", "taxonomy_coverage", "cycles", "output_root")}, indent=2))
-        if not args.execute:
-            return 0
-        return 0 if result.get("candidate_count", 0) > 0 else 1
+        single_max_inputs = 0 if (time_budget_mode and args.max_total_inputs is None) else args.max_total_inputs
+        cycles_out = []
+        prev_ckpt = args.resume_from
+        last_result = None
+        total_sel = 0
+        total_cands = 0
 
-    if is_s4_profile(profile):
-        root = args.output_root.resolve()
-        if root.exists() and any(root.iterdir()):
-            parser.error("output root must be new or empty: " + str(root))
-        root.mkdir(parents=True, exist_ok=True)
-        campaign_id = "fuzz-" + uuid.uuid4().hex
-        out = root / "cycle-0000"
-        result = run_s4_cycle(
-            out,
-            profile=profile,
-            cycle_id=args.cycle_id,
-            run_id=f"{campaign_id}.0000",
-            execute=args.execute,
-            domain_id=args.domain_id,
-            seed=0 if args.seed is None else args.seed,
-            max_inputs=args.max_total_inputs,
-            max_seconds=args.max_wall_seconds,
-            stop_on_candidate=bool(args.stop_on_candidate),
-            stop_on_anomaly=bool(args.stop_on_anomaly),
-            resume_from=args.resume_from,
-            source_manifest=source,
-        )
-        cycle = {
-            "index": 0,
-            "output_dir": str(out),
-            "run_id": result["run_id"],
-            "profile_id": result.get("profile_id"),
-            "module_id": "s4",
-            "stop_reason": result.get("stop_reason"),
-            "formal_root_cause_count": result.get("formal_root_cause_count", 0),
-            "provisional_count": result.get("provisional_count", 0),
-            "candidate_count": result.get("candidate_count", 0),
-            "differential_count": result.get("differential_count", 0),
-            "taxonomy_coverage": result.get("taxonomy_coverage"),
-            "abort": None,
-            "selected": result["budget"]["selected"],
-            "actual": result["budget"]["actual"],
-            "executed": result["budget"]["executed"],
-        }
-        summary = {
-            "schema": "r2f.fuzz-campaign-driver/v1",
-            "module_id": "s4",
-            "output_root": str(root),
-            "campaign_id": campaign_id,
-            "profile_id": profile.get("profile_id"),
-            "cycle_id": args.cycle_id,
-            "source_manifest": source,
-            "execute": bool(args.execute),
-            "status": "stopped",
-            "stop_reason": result.get("stop_reason"),
-            "total_selected": result["budget"]["selected"],
-            "formal_root_cause_count": result.get("formal_root_cause_count", 0),
-            "taxonomy_coverage": result.get("taxonomy_coverage"),
-            "taxonomy_coverage_path": result.get("taxonomy_coverage_path"),
-            "checkpoint_path": result.get("checkpoint_path"),
-            "cycles": [cycle],
-            "final_cycle": cycle,
-            "candidate_ledger_path": result.get("candidate_ledger_path"),
-        }
-        _atomic_json(root / "campaign-journal.json", summary)
-        print(json.dumps({key: summary[key] for key in
-                          ("stop_reason", "total_selected", "formal_root_cause_count", "taxonomy_coverage", "cycles", "output_root")}, indent=2))
-        if not args.execute:
-            return 0
-        return 0 if result.get("candidate_count", 0) > 0 else 1
+        for cidx in range(n_cycles):
+            rem_sec = None
+            if deadline_single is not None:
+                rem_sec = deadline_single - time.monotonic()
+                if args.execute and rem_sec <= 1.0 and cidx > 0:
+                    break
+            out = root / f"cycle-{cidx:04d}"
+            c_seed = (0 if args.seed is None else args.seed) + cidx
+            result = runner_fn(
+                out,
+                profile=profile,
+                cycle_id=args.cycle_id if cidx == 0 else f"{args.cycle_id}_c{cidx}",
+                run_id=f"{campaign_id}.{cidx:04d}",
+                execute=args.execute,
+                domain_id=args.domain_id,
+                seed=c_seed,
+                max_inputs=single_max_inputs,
+                max_seconds=rem_sec,
+                stop_on_candidate=bool(args.stop_on_candidate),
+                stop_on_anomaly=bool(args.stop_on_anomaly),
+                resume_from=prev_ckpt,
+                source_manifest=source,
+            )
+            last_result = result
+            total_sel += int(result["budget"]["selected"])
+            total_cands += int(result.get("candidate_count", 0))
+            cycle = {
+                "index": cidx,
+                "output_dir": str(out),
+                "run_id": result["run_id"],
+                "profile_id": result.get("profile_id"),
+                "module_id": mod_id,
+                "stop_reason": result.get("stop_reason"),
+                "formal_root_cause_count": result.get("formal_root_cause_count", 0),
+                "provisional_count": result.get("provisional_count", 0),
+                "candidate_count": result.get("candidate_count", 0),
+                "differential_count": result.get("differential_count", 0),
+                "taxonomy_coverage": result.get("taxonomy_coverage"),
+                "abort": None,
+                "selected": result["budget"]["selected"],
+                "actual": result["budget"]["actual"],
+                "executed": result["budget"]["executed"],
+            }
+            if "candidate_stop" in result:
+                cycle["candidate_stop"] = result.get("candidate_stop")
+            cycles_out.append(cycle)
+            ckpt_p = result.get("checkpoint_path")
+            if ckpt_p and Path(str(ckpt_p)).is_file():
+                prev_ckpt = Path(str(ckpt_p))
+            if result.get("stop_reason") in ("candidate_found", "anomaly_found", "wall_clock_cap_reached"):
+                break
 
-    if is_s6_profile(profile):
-        root = args.output_root.resolve()
-        if root.exists() and any(root.iterdir()):
-            parser.error("output root must be new or empty: " + str(root))
-        root.mkdir(parents=True, exist_ok=True)
-        campaign_id = "fuzz-" + uuid.uuid4().hex
-        out = root / "cycle-0000"
-        result = run_s6_cycle(
-            out,
-            profile=profile,
-            cycle_id=args.cycle_id,
-            run_id=f"{campaign_id}.0000",
-            execute=args.execute,
-            domain_id=args.domain_id,
-            seed=0 if args.seed is None else args.seed,
-            max_inputs=args.max_total_inputs,
-            max_seconds=args.max_wall_seconds,
-            stop_on_candidate=bool(args.stop_on_candidate),
-            stop_on_anomaly=bool(args.stop_on_anomaly),
-            resume_from=args.resume_from,
-            source_manifest=source,
-        )
-        cycle = {
-            "index": 0,
-            "output_dir": str(out),
-            "run_id": result["run_id"],
-            "profile_id": result.get("profile_id"),
-            "module_id": "s6",
-            "stop_reason": result.get("stop_reason"),
-            "formal_root_cause_count": result.get("formal_root_cause_count", 0),
-            "provisional_count": result.get("provisional_count", 0),
-            "candidate_count": result.get("candidate_count", 0),
-            "differential_count": result.get("differential_count", 0),
-            "taxonomy_coverage": result.get("taxonomy_coverage"),
-            "abort": None,
-            "selected": result["budget"]["selected"],
-            "actual": result["budget"]["actual"],
-            "executed": result["budget"]["executed"],
-        }
+        assert last_result is not None
         summary = {
             "schema": "r2f.fuzz-campaign-driver/v1",
-            "module_id": "s6",
+            "module_id": mod_id,
             "output_root": str(root),
             "campaign_id": campaign_id,
             "profile_id": profile.get("profile_id"),
             "cycle_id": args.cycle_id,
             "source_manifest": source,
             "execute": bool(args.execute),
+            "time_budget_mode": time_budget_mode,
             "status": "stopped",
-            "stop_reason": result.get("stop_reason"),
-            "total_selected": result["budget"]["selected"],
-            "formal_root_cause_count": result.get("formal_root_cause_count", 0),
-            "taxonomy_coverage": result.get("taxonomy_coverage"),
-            "taxonomy_coverage_path": result.get("taxonomy_coverage_path"),
-            "checkpoint_path": result.get("checkpoint_path"),
-            "cycles": [cycle],
-            "final_cycle": cycle,
-            "candidate_ledger_path": result.get("candidate_ledger_path"),
+            "stop_reason": last_result.get("stop_reason"),
+            "total_selected": total_sel,
+            "formal_root_cause_count": last_result.get("formal_root_cause_count", 0),
+            "taxonomy_coverage": last_result.get("taxonomy_coverage"),
+            "taxonomy_coverage_path": last_result.get("taxonomy_coverage_path"),
+            "checkpoint_path": last_result.get("checkpoint_path"),
+            "cycles": cycles_out,
+            "final_cycle": cycles_out[-1],
+            "candidate_ledger_path": last_result.get("candidate_ledger_path"),
         }
         _atomic_json(root / "campaign-journal.json", summary)
         print(json.dumps({key: summary[key] for key in
                           ("stop_reason", "total_selected", "formal_root_cause_count", "taxonomy_coverage", "cycles", "output_root")}, indent=2))
         if not args.execute:
             return 0
-        return 0 if result.get("candidate_count", 0) > 0 else 1
-
-    if is_s8_profile(profile):
-        root = args.output_root.resolve()
-        if root.exists() and any(root.iterdir()):
-            parser.error("output root must be new or empty: " + str(root))
-        root.mkdir(parents=True, exist_ok=True)
-        campaign_id = "fuzz-" + uuid.uuid4().hex
-        out = root / "cycle-0000"
-        result = run_s8_cycle(
-            out,
-            profile=profile,
-            cycle_id=args.cycle_id,
-            run_id=f"{campaign_id}.0000",
-            execute=args.execute,
-            domain_id=args.domain_id,
-            seed=0 if args.seed is None else args.seed,
-            max_inputs=args.max_total_inputs,
-            max_seconds=args.max_wall_seconds,
-            stop_on_candidate=bool(args.stop_on_candidate),
-            stop_on_anomaly=bool(args.stop_on_anomaly),
-            resume_from=args.resume_from,
-            source_manifest=source,
-        )
-        cycle = {
-            "index": 0,
-            "output_dir": str(out),
-            "run_id": result["run_id"],
-            "profile_id": result.get("profile_id"),
-            "module_id": "s8",
-            "stop_reason": result.get("stop_reason"),
-            "formal_root_cause_count": result.get("formal_root_cause_count", 0),
-            "provisional_count": result.get("provisional_count", 0),
-            "candidate_count": result.get("candidate_count", 0),
-            "differential_count": result.get("differential_count", 0),
-            "taxonomy_coverage": result.get("taxonomy_coverage"),
-            "abort": None,
-            "selected": result["budget"]["selected"],
-            "actual": result["budget"]["actual"],
-            "executed": result["budget"]["executed"],
-        }
-        summary = {
-            "schema": "r2f.fuzz-campaign-driver/v1",
-            "module_id": "s8",
-            "output_root": str(root),
-            "campaign_id": campaign_id,
-            "profile_id": profile.get("profile_id"),
-            "cycle_id": args.cycle_id,
-            "source_manifest": source,
-            "execute": bool(args.execute),
-            "status": "stopped",
-            "stop_reason": result.get("stop_reason"),
-            "total_selected": result["budget"]["selected"],
-            "formal_root_cause_count": result.get("formal_root_cause_count", 0),
-            "taxonomy_coverage": result.get("taxonomy_coverage"),
-            "taxonomy_coverage_path": result.get("taxonomy_coverage_path"),
-            "checkpoint_path": result.get("checkpoint_path"),
-            "cycles": [cycle],
-            "final_cycle": cycle,
-            "candidate_ledger_path": result.get("candidate_ledger_path"),
-        }
-        _atomic_json(root / "campaign-journal.json", summary)
-        print(json.dumps({key: summary[key] for key in
-                          ("stop_reason", "total_selected", "formal_root_cause_count", "taxonomy_coverage", "cycles", "output_root")}, indent=2))
-        if not args.execute:
-            return 0
-        return 0 if result.get("candidate_count", 0) > 0 else 1
-
-    if is_s1_disc_profile(profile):
-        root = args.output_root.resolve()
-        if root.exists() and any(root.iterdir()):
-            parser.error("output root must be new or empty: " + str(root))
-        root.mkdir(parents=True, exist_ok=True)
-        campaign_id = "fuzz-" + uuid.uuid4().hex
-        out = root / "cycle-0000"
-        result = run_s1_disc_cycle(
-            out,
-            profile=profile,
-            cycle_id=args.cycle_id,
-            run_id=f"{campaign_id}.0000",
-            execute=args.execute,
-            domain_id=args.domain_id,
-            seed=0 if args.seed is None else args.seed,
-            max_inputs=args.max_total_inputs,
-            max_seconds=args.max_wall_seconds,
-            stop_on_candidate=bool(args.stop_on_candidate),
-            stop_on_anomaly=bool(args.stop_on_anomaly),
-            resume_from=args.resume_from,
-            source_manifest=source,
-        )
-        cycle = {
-            "index": 0,
-            "output_dir": str(out),
-            "run_id": result["run_id"],
-            "profile_id": result.get("profile_id"),
-            "module_id": "s1",
-            "stop_reason": result.get("stop_reason"),
-            "formal_root_cause_count": result.get("formal_root_cause_count", 0),
-            "candidate_count": result.get("candidate_count", 0),
-            "differential_count": result.get("differential_count", 0),
-            "taxonomy_coverage": result.get("taxonomy_coverage"),
-            "abort": None,
-            "selected": result["budget"]["selected"],
-            "actual": result["budget"]["actual"],
-            "executed": result["budget"]["executed"],
-        }
-        summary = {
-            "schema": "r2f.fuzz-campaign-driver/v1",
-            "module_id": "s1",
-            "output_root": str(root),
-            "campaign_id": campaign_id,
-            "profile_id": profile.get("profile_id"),
-            "cycle_id": args.cycle_id,
-            "source_manifest": source,
-            "execute": bool(args.execute),
-            "status": "stopped",
-            "stop_reason": result.get("stop_reason"),
-            "total_selected": result["budget"]["selected"],
-            "formal_root_cause_count": result.get("formal_root_cause_count", 0),
-            "taxonomy_coverage": result.get("taxonomy_coverage"),
-            "taxonomy_coverage_path": result.get("taxonomy_coverage_path"),
-            "checkpoint_path": result.get("checkpoint_path"),
-            "cycles": [cycle],
-            "final_cycle": cycle,
-            "candidate_ledger_path": result.get("candidate_ledger_path"),
-        }
-        _atomic_json(root / "campaign-journal.json", summary)
-        print(json.dumps({key: summary[key] for key in
-                          ("stop_reason", "total_selected", "formal_root_cause_count", "taxonomy_coverage", "cycles", "output_root")}, indent=2))
-        if not args.execute:
-            return 0
-        return 0 if result.get("candidate_count", 0) > 0 else 1
+        return 0 if total_cands > 0 else 1
 
     if is_s1_cross_rmw_profile(profile):
         root = args.output_root.resolve()
@@ -696,138 +598,6 @@ def main(argv=None):
         print(json.dumps({key: summary[key] for key in
                           ("stop_reason", "total_selected", "output_root")}, indent=2))
         return 0
-
-    if is_s3_profile(profile):
-        root = args.output_root.resolve()
-        if root.exists() and any(root.iterdir()):
-            parser.error("output root must be new or empty: " + str(root))
-        root.mkdir(parents=True, exist_ok=True)
-        campaign_id = "fuzz-" + uuid.uuid4().hex
-        out = root / "cycle-0000"
-        result = run_s3_cycle(
-            out,
-            profile=profile,
-            cycle_id=args.cycle_id,
-            run_id=f"{campaign_id}.0000",
-            execute=args.execute,
-            domain_id=args.domain_id,
-            seed=0 if args.seed is None else args.seed,
-            max_inputs=args.max_total_inputs,
-            max_seconds=args.max_wall_seconds,
-            stop_on_candidate=bool(args.stop_on_candidate),
-            stop_on_anomaly=bool(args.stop_on_anomaly),
-            resume_from=args.resume_from,
-            source_manifest=source,
-        )
-        cycle = {
-            "index": 0,
-            "output_dir": str(out),
-            "run_id": result["run_id"],
-            "profile_id": result.get("profile_id"),
-            "module_id": "s3",
-            "stop_reason": result.get("stop_reason"),
-            "formal_root_cause_count": result.get("formal_root_cause_count", 0),
-            "provisional_count": result.get("provisional_count", 0),
-            "candidate_count": result.get("candidate_count", 0),
-            "differential_count": result.get("differential_count", 0),
-            "taxonomy_coverage": result.get("taxonomy_coverage"),
-            "abort": None,
-            "selected": result["budget"]["selected"],
-            "actual": result["budget"]["actual"],
-            "executed": result["budget"]["executed"],
-        }
-        summary = {
-            "schema": "r2f.fuzz-campaign-driver/v1",
-            "module_id": "s3",
-            "output_root": str(root),
-            "campaign_id": campaign_id,
-            "profile_id": profile.get("profile_id"),
-            "cycle_id": args.cycle_id,
-            "source_manifest": source,
-            "execute": bool(args.execute),
-            "status": "stopped",
-            "stop_reason": result.get("stop_reason"),
-            "total_selected": result["budget"]["selected"],
-            "formal_root_cause_count": result.get("formal_root_cause_count", 0),
-            "taxonomy_coverage": result.get("taxonomy_coverage"),
-            "taxonomy_coverage_path": result.get("taxonomy_coverage_path"),
-            "checkpoint_path": result.get("checkpoint_path"),
-            "cycles": [cycle],
-            "final_cycle": cycle,
-            "candidate_ledger_path": result.get("candidate_ledger_path"),
-        }
-        _atomic_json(root / "campaign-journal.json", summary)
-        print(json.dumps({key: summary[key] for key in
-                          ("stop_reason", "total_selected", "formal_root_cause_count", "taxonomy_coverage", "cycles", "output_root")}, indent=2))
-        if not args.execute:
-            return 0
-        return 0 if result.get("candidate_count", 0) > 0 else 1
-
-    if is_s5_profile(profile):
-        root = args.output_root.resolve()
-        if root.exists() and any(root.iterdir()):
-            parser.error("output root must be new or empty: " + str(root))
-        root.mkdir(parents=True, exist_ok=True)
-        campaign_id = "fuzz-" + uuid.uuid4().hex
-        out = root / "cycle-0000"
-        result = run_s5_cycle(
-            out,
-            profile=profile,
-            cycle_id=args.cycle_id,
-            run_id=f"{campaign_id}.0000",
-            execute=args.execute,
-            domain_id=args.domain_id,
-            seed=0 if args.seed is None else args.seed,
-            max_inputs=args.max_total_inputs,
-            max_seconds=args.max_wall_seconds,
-            stop_on_candidate=bool(args.stop_on_candidate),
-            stop_on_anomaly=bool(args.stop_on_anomaly),
-            resume_from=args.resume_from,
-            source_manifest=source,
-        )
-        cycle = {
-            "index": 0,
-            "output_dir": str(out),
-            "run_id": result["run_id"],
-            "profile_id": result.get("profile_id"),
-            "module_id": "s5",
-            "stop_reason": result.get("stop_reason"),
-            "candidate_stop": result.get("candidate_stop"),
-            "formal_root_cause_count": result.get("formal_root_cause_count", 0),
-            "candidate_count": result.get("candidate_count", 0),
-            "differential_count": result.get("differential_count", 0),
-            "taxonomy_coverage": result.get("taxonomy_coverage"),
-            "abort": None,
-            "selected": result["budget"]["selected"],
-            "actual": result["budget"]["actual"],
-            "executed": result["budget"]["executed"],
-        }
-        summary = {
-            "schema": "r2f.fuzz-campaign-driver/v1",
-            "module_id": "s5",
-            "output_root": str(root),
-            "campaign_id": campaign_id,
-            "profile_id": profile.get("profile_id"),
-            "cycle_id": args.cycle_id,
-            "source_manifest": source,
-            "execute": bool(args.execute),
-            "status": "stopped",
-            "stop_reason": result.get("stop_reason"),
-            "total_selected": result["budget"]["selected"],
-            "formal_root_cause_count": result.get("formal_root_cause_count", 0),
-            "taxonomy_coverage": result.get("taxonomy_coverage"),
-            "taxonomy_coverage_path": result.get("taxonomy_coverage_path"),
-            "checkpoint_path": result.get("checkpoint_path"),
-            "cycles": [cycle],
-            "final_cycle": cycle,
-            "candidate_ledger_path": result.get("candidate_ledger_path"),
-        }
-        _atomic_json(root / "campaign-journal.json", summary)
-        print(json.dumps({key: summary[key] for key in
-                          ("stop_reason", "total_selected", "formal_root_cause_count", "taxonomy_coverage", "cycles", "output_root")}, indent=2))
-        if not args.execute:
-            return 0
-        return 0 if result.get("candidate_count", 0) > 0 else 1
 
     try:
         policy = candidate_policy(profile, confirm_repeats=args.confirm_repeats,

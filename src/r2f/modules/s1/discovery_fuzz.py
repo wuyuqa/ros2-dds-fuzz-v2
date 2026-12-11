@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from r2f.core.interfaces import ExecutionServices
+from r2f.core.bfs_frontier import FrontierBFSScheduler, allocate_domain_in_bucket
 from r2f.core.pipeline import (
     ArtifactDiet,
     CandidateKey,
@@ -632,18 +633,73 @@ def _materialize_s1_evolved(
     return out
 
 
+S1_BFS_PRIMITIVES: tuple[tuple[str, str], ...] = (
+    ("spdp_zero_guid", "S1.B1"),
+    ("spdp_bad_lease", "S1.B1"),
+    ("spdp_bad_framing", "S1.B1"),
+    ("spdp_dispose", "S1.B1"),
+    ("sedp_pub_bad_utf8", "S1.B3"),
+    ("sedp_pub_illegal_qos", "S1.B3"),
+    ("sedp_pub_huge_len", "S1.B3"),
+    ("sedp_sub_cft", "S1.B3"),
+)
+
+
+def _s1_step_from_primitive(prim: str, rng: random.Random) -> tuple[dict[str, Any], list[str]]:
+    if prim == "spdp_zero_guid":
+        return {"kind": "spdp_announce", "peer_slot": 0, "delay_ms": 8.0}, ["S1.B1.spdp_guid_uniqueness"]
+    if prim == "spdp_bad_lease":
+        return {"kind": "spdp_announce", "peer_slot": 1, "delay_ms": 8.0, "lease": rng.choice([[0, 0], [-1, -1]])}, ["S1.B1.spdp_lease_boundary"]
+    if prim == "spdp_bad_framing":
+        return {"kind": "spdp_announce", "peer_slot": 2, "delay_ms": 8.0, "sentinel": False, "last_plen_override": 0xFFF0, "prop_overflow": True}, ["S1.B1.spdp_param_list_framing"]
+    if prim == "spdp_dispose":
+        return {"kind": "spdp_dispose", "peer_slot": 1, "delay_ms": 12.0}, ["S1.B1.pdp_announce_dispose_churn", "S1.B3.pdp_edp_ordering_race"]
+    if prim == "sedp_pub_bad_utf8":
+        return {"kind": "sedp_pub", "peer_slot": 1, "delay_ms": 8.0, "topic_mode": "bad_utf8", "illegal_qos": False, "eid_hex": "00002103"}, ["S1.B3.sedp_topic_type_bounds"]
+    if prim == "sedp_pub_illegal_qos":
+        return {"kind": "sedp_pub", "peer_slot": 2, "delay_ms": 8.0, "topic_mode": "valid", "illegal_qos": True, "eid_hex": "00002104"}, ["S1.B3.pdp_edp_ordering_race"]
+    if prim == "sedp_pub_huge_len":
+        return {"kind": "sedp_pub", "peer_slot": 1, "delay_ms": 8.0, "topic_mode": "huge_len", "illegal_qos": False, "eid_hex": "00002103"}, ["S1.B3.sedp_topic_type_bounds"]
+    return {"kind": "sedp_sub_cft", "peer_slot": 1, "delay_ms": 8.0, "param_count": rng.choice([0, 257, 0x7FFFFFFF])}, ["S1.B3.sedp_wire_cft_property"]
+
+
 def generate_s1_evolved_case(
     rng: random.Random,
     *,
     evolution_index: int,
     rmws: list[str],
     seed: int = 0,
+    bfs_ops: Sequence[str] | None = None,
+    rmw_override: str | None = None,
+    depth_override: int | None = None,
 ) -> dict[str, Any]:
-    """Deterministically synthesize a Depth-2+ multi-step SPDP<->SEDP discovery sequence."""
-    rmw = rmws[evolution_index % len(rmws)]
-    n_steps = rng.randint(2, 5)
+    """Deterministically synthesize a Depth-2/3 multi-step SPDP<->SEDP discovery sequence."""
+    rmw = str(rmw_override) if rmw_override else rmws[evolution_index % len(rmws)]
     steps: list[dict[str, Any]] = []
     caps: list[str] = ["S1.B3.graph_projection_reconciliation"]
+
+    if bfs_ops:
+        for prim in bfs_ops:
+            st, st_caps = _s1_step_from_primitive(str(prim), rng)
+            steps.append(st)
+            caps.extend(st_caps)
+        depth_val = int(depth_override or len(bfs_ops))
+        chain = "s1.bfs." + "+".join(str(p) for p in bfs_ops)
+        return {
+            "depth": depth_val,
+            "operator_id": "s1.composed.depth2",
+            "operator_chain": chain,
+            "family": "S1.B3" if any(s["kind"].startswith("sedp") for s in steps) else "S1.B1",
+            "capabilities": sorted(set(caps)),
+            "target_id": S1_WIRE_DISCOVERY_TARGET,
+            "rmw": rmw,
+            "peer_rmw": rmw,
+            "mode": "wire_discovery",
+            "seed": seed,
+            "mutation_spec": {"operator_id": "s1.composed.depth2", "steps": steps},
+        }
+
+    n_steps = rng.randint(2, 5)
 
     for _ in range(n_steps):
         sk = rng.choice(["spdp_announce", "sedp_pub", "spdp_dispose", "sedp_sub_cft"])
@@ -1550,6 +1606,7 @@ def run_s1_disc_cycle(
     stop_on_anomaly: bool = False,
     resume_from: Path | None = None,
     source_manifest: Mapping[str, Any] | None = None,
+    domain_pool_size: int | None = None,
     carrier=None,
 ) -> dict[str, Any]:
     out = Path(output_dir).resolve()
@@ -1567,27 +1624,35 @@ def run_s1_disc_cycle(
     ros_setup = str(profile.get("runtime", {}).get("ros_setup", "/opt/ros/jazzy/setup.bash"))
 
     profile_max = profile.get("budget", {}).get("max_inputs")
-    effective_max = (
-        int(max_inputs)
-        if max_inputs is not None
-        else (int(profile_max) if profile_max is not None else len(depth1_plan))
-    )
-    if not continuous_evolution:
+    if max_inputs is not None and int(max_inputs) <= 0 and continuous_evolution:
+        effective_max: int | None = None
+    else:
+        effective_max = (
+            int(max_inputs)
+            if max_inputs is not None
+            else (int(profile_max) if profile_max is not None else len(depth1_plan))
+        )
+    if not continuous_evolution and effective_max is not None:
         depth1_plan = depth1_plan[:effective_max]
 
     completed_d1: set[int] = set()
     evo_idx = 0
     executed_caps: set[str] = set()
+    known_coarse_keys: set[str] = set()
+    bfs = FrontierBFSScheduler(S1_BFS_PRIMITIVES, rmws, max_depth=3)
     if resume_from is not None and Path(resume_from).is_file():
         ckpt = json.loads(Path(resume_from).read_text(encoding="utf-8"))
         if ckpt.get("schema") == S1_DISC_CHECKPOINT_SCHEMA:
             completed_d1 = set(int(i) for i in ckpt.get("completed_depth1_indices", []))
             evo_idx = int(ckpt.get("next_evolution_index", 0))
             executed_caps.update(ckpt.get("covered_capabilities", []))
+            known_coarse_keys.update(str(k) for k in (ckpt.get("known_coarse_keys") or []))
+            bfs.load_checkpoint(ckpt.get("bfs_state"))
 
     rng = random.Random(int(seed) + 7717)
-    for _ in range(evo_idx):
-        generate_s1_evolved_case(rng, evolution_index=0, rmws=rmws, seed=seed)
+    if bfs.seen_count == 0:
+        for _ in range(evo_idx):
+            generate_s1_evolved_case(rng, evolution_index=0, rmws=rmws, seed=seed)
 
     ledger = UnifiedCandidateLedger(
         module_id="s1",
@@ -1601,6 +1666,7 @@ def run_s1_disc_cycle(
     stop_reason = "execute_false_planned_only" if not execute else "plan_exhausted"
     d1_done = 0
     d2_done = 0
+    d3_done = 0
 
     def _save_ckpt(label: str) -> None:
         _atomic_json(out / "checkpoint.json", {
@@ -1615,6 +1681,8 @@ def run_s1_disc_cycle(
             "executed_count": len(executed_results),
             "formal_root_cause_count": ledger.formal_root_cause_count,
             "covered_capabilities": sorted(executed_caps),
+            "known_coarse_keys": sorted(known_coarse_keys),
+            "bfs_state": bfs.to_checkpoint(),
             "elapsed_sec": round(time.monotonic() - started, 4),
         })
 
@@ -1625,7 +1693,18 @@ def run_s1_disc_cycle(
                 completed_d1.add(i)
                 return {**item, "case_index": gidx}
         if continuous_evolution:
-            evo = generate_s1_evolved_case(rng, evolution_index=evo_idx, rmws=rmws, seed=seed)
+            fc = bfs.next_candidate()
+            evo = generate_s1_evolved_case(
+                rng,
+                evolution_index=evo_idx,
+                rmws=rmws,
+                seed=seed,
+                bfs_ops=fc.ops if fc is not None else None,
+                rmw_override=fc.rmw if fc is not None else None,
+                depth_override=fc.depth if fc is not None else None,
+            )
+            if fc is not None:
+                evo["_bfs_ops"] = list(fc.ops)
             evo_idx += 1
             return {**evo, "case_index": gidx}
         return None
@@ -1633,7 +1712,7 @@ def run_s1_disc_cycle(
     if execute:
         gidx = 0
         while True:
-            if len(executed_results) >= effective_max:
+            if effective_max is not None and len(executed_results) >= effective_max:
                 stop_reason = "max_inputs_reached" if continuous_evolution else "plan_exhausted"
                 break
             if max_seconds is not None and (time.monotonic() - started) >= float(max_seconds):
@@ -1670,7 +1749,7 @@ def run_s1_disc_cycle(
             safe_op = str(item.get("operator_chain", item["operator_id"])).replace(".", "_").replace("->", "_")[:48]
             case_dir = out / "cases" / f"case-{gidx:04d}-{safe_op}-{item['rmw']}"
             case_dir.mkdir(parents=True, exist_ok=True)
-            case_domain = ((int(domain_id) + gidx) % 100) + 100
+            case_domain = allocate_domain_in_bucket(domain_id, gidx, pool_size=domain_pool_size)
 
             prepared = services.mutation_provider.prepare(scenario)
             exec_ctx: dict[str, Any] = {
@@ -1683,6 +1762,7 @@ def run_s1_disc_cycle(
             if malloc_perturb is not None:
                 exec_ctx["malloc_perturb"] = malloc_perturb
 
+            case_started = time.monotonic()
             raw_bundle = services.carrier.apply(scenario, prepared, execution=exec_ctx)
             facts = services.fact_producer.produce(raw_bundle)
             verdict = services.oracle.evaluate(scenario, facts)
@@ -1697,13 +1777,25 @@ def run_s1_disc_cycle(
                 raw_sha256 = hashlib.sha256(rb).hexdigest()
                 facts["raw_sha256"] = raw_sha256
 
+            case_elapsed = round(time.monotonic() - case_started, 4)
+            campaign_elapsed = round(time.monotonic() - started, 4)
+            item_depth = int(item.get("depth", 1))
             if facts.get("preconditions_passed"):
                 executed_caps.update(item.get("capabilities") or [])
+                if item.get("_bfs_ops"):
+                    bfs.register_observation(
+                        depth=item_depth,
+                        ops=list(item["_bfs_ops"]),
+                        is_anomaly=is_anomaly,
+                        side_channel_novel=bool(facts.get("graph_errors")),
+                    )
 
-            if item.get("depth", 1) == 1:
+            if item_depth == 1:
                 d1_done += 1
-            else:
+            elif item_depth == 2:
                 d2_done += 1
+            else:
+                d3_done += 1
 
             capsule_path = case_dir / "capsule.json"
             capsule = {
@@ -1743,6 +1835,8 @@ def run_s1_disc_cycle(
                 "rmw": item["rmw"],
                 "peer_rmw": item.get("peer_rmw", item["rmw"]),
                 "domain_id": case_domain,
+                "case_elapsed_sec": case_elapsed,
+                "campaign_elapsed_sec": campaign_elapsed,
                 "capsule_path": str(capsule_path),
                 "raw_path": str(raw_path),
                 "raw_sha256": raw_sha256,
@@ -1753,6 +1847,7 @@ def run_s1_disc_cycle(
 
             if verdict.get("candidate_eligible"):
                 ckey = derive_s1_disc_candidate_key(facts, verdict)
+                known_coarse_keys.add(ckey.coarse_key)
                 cand = {
                     "candidate_id": f"s1-{gidx:04d}-{item['operator_id']}-{item['rmw']}",
                     "module_id": "s1",
@@ -1837,6 +1932,7 @@ def run_s1_disc_cycle(
             "executed": sum(1 for r in executed_results if r["facts"].get("preconditions_passed")),
             "depth1_executed": d1_done,
             "depth2_executed": d2_done,
+            "depth3_executed": d3_done,
         },
         "formal_root_cause_count": ledger.formal_root_cause_count,
         "differential_count": len(diffs),

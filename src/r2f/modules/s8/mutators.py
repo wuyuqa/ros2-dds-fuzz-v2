@@ -278,11 +278,23 @@ def generate_s8_evolved_case(
     evolution_index: int,
     rmws: list[str],
     seed: int = 0,
+    chosen_op_ids: Sequence[str] | None = None,
+    rmw_override: str | None = None,
 ) -> dict[str, Any]:
     """Synthesize a Depth-2 or Depth-3 compositional external stimulus sequence."""
-    depth = 2 if (evolution_index % 3 != 2) else 3
     all_ops = list(_OPERATOR_LIST)
-    chosen = rng.sample(all_ops, k=min(depth, len(all_ops)))
+    if chosen_op_ids:
+        chosen = [S8_OPERATORS[oid] for oid in chosen_op_ids if oid in S8_OPERATORS][:3]
+        if len(chosen) < 2:
+            for op in all_ops:
+                if op not in chosen:
+                    chosen.append(op)
+                if len(chosen) >= 2:
+                    break
+        depth = len(chosen)
+    else:
+        depth = 2 if (evolution_index % 3 != 2) else 3
+        chosen = rng.sample(all_ops, k=min(depth, len(all_ops)))
 
     combined_steps: list[dict[str, Any]] = []
     combined_caps: list[str] = []
@@ -319,7 +331,7 @@ def generate_s8_evolved_case(
     else:
         exec_mode = rng.choice(["single_threaded", "multi_threaded", "events_executor", "waitset_loop"])
 
-    rmw = rmws[evolution_index % len(rmws)]
+    rmw = str(rmw_override) if rmw_override else rmws[evolution_index % len(rmws)]
     primary = chosen[0]
     chain = "+".join(op.operator_id for op in chosen)
 

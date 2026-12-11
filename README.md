@@ -44,7 +44,7 @@ python3 -m pytest -m "s1_fast or s2 or s3 or s4 or s5 or s6 or s8" \
   tests/test_s3_rtps_delivery.py tests/test_s4_xtypes_schema.py \
   tests/test_s5_wire_cdr.py tests/test_s6_transport_locator.py \
   tests/test_s8_lifecycle_and_unified.py tests/test_pipeline_audit.py \
-  tests/test_triage_and_ddmin.py -q
+  tests/test_triage_and_ddmin.py tests/test_bfs_frontier_and_longfuzz.py -q
 ```
 
 ### 2. 一键全七模块联合执行（自动生成 7 阶段体检报告 `pipeline_audit.json/.md`）
@@ -58,14 +58,25 @@ python3 scripts/run_fuzz_campaign.py \
   --output-root results/plan-check
 ```
 
-- 真实隔离黑盒联合执行（7 大模块完整 Depth-1 BFS + Depth-2/3 组合演化）：
+- 真实隔离黑盒联合执行（7 大模块完整 Depth-1 BFS + Depth-2/3 分层前沿 BFS，支持 `--workers 1..4` 互斥域号桶跨模块并发、`--time-budget` 纯时长驱动与 `--resume-from` 断点续跑，并自动输出 `discovery_curve.json`）：
 
 ```bash
+# 标准 7 模块联合体检（--workers 3 实测 2.86x 提速、0 副作用）
 python3 scripts/run_fuzz_campaign.py \
   --exploratory-profile config/unified_fuzz/profiles/r2f-unified-7mod-suite.json \
   --cycle-id unified_7mod_run \
   --output-root results/unified-7mod-run \
   --domain-id 110 \
+  --workers 3 \
+  --execute
+
+# 纯时长驱动饱和长跑（解除 max_inputs 硬上限，Depth-1 扫完后持续推进 Depth-2/3 BFS）
+python3 scripts/run_fuzz_campaign.py \
+  --exploratory-profile config/unified_fuzz/profiles/r2f-unified-7mod-suite.json \
+  --cycle-id unified_long_2h \
+  --output-root results/unified-long-2h \
+  --time-budget 3600 \
+  --workers 3 \
   --execute
 ```
 

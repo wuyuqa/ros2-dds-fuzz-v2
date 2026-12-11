@@ -521,14 +521,46 @@ def generate_s6_evolved_case(
     case_index: int,
     rmws: list[str],
     seed_pool: list[dict[str, Any]] | None = None,
+    chosen_op_ids: Sequence[str] | None = None,
+    rmw_override: str | None = None,
 ) -> dict[str, Any]:
     """Synthesize a Depth-2/3 compositional transport/locator/SHM sequence case."""
-    rmw = rng.choice(rmws)
+    rmw = str(rmw_override) if rmw_override else rng.choice(rmws)
     std_ops = [op for op in S6_OPERATORS.values() if op.transport_mode == "standard_wire_and_shm"]
     special_ops = [op for op in S6_OPERATORS.values() if op.transport_mode != "standard_wire_and_shm"]
 
-    # 20% of evolved cases exercise perturbed special-topology sessions (DS + malformed wire, LOCALHOST, veth flap)
-    if special_ops and rng.random() < 0.20:
+    if chosen_op_ids:
+        bfs_ops = [S6_OPERATORS[oid] for oid in chosen_op_ids if oid in S6_OPERATORS]
+        bfs_std = [op for op in bfs_ops if op.transport_mode == "standard_wire_and_shm"]
+        if len(bfs_std) >= 2:
+            chosen = bfs_std[:3]
+        elif bfs_ops and bfs_ops[0].transport_mode != "standard_wire_and_shm":
+            base_sp = bfs_ops[0]
+            peer_cfg = dict(base_sp.peer_config)
+            t_over = dict(base_sp.target_overrides)
+            exp = dict(base_sp.oracle_expectations)
+            chain_name = "+".join(op.operator_id for op in bfs_ops)
+            if base_sp.transport_mode == "discovery_server_reconnect":
+                peer_cfg["ds_malformed_wire"] = True
+            return {
+                "case_index": case_index,
+                "depth": len(bfs_ops),
+                "operator_id": base_sp.operator_id,
+                "operator_chain": chain_name,
+                "family": base_sp.family,
+                "capabilities": list(dict.fromkeys(c for op in bfs_ops for c in op.capabilities)),
+                "target_id": base_sp.target_id,
+                "rmw": rmw,
+                "transport_mode": base_sp.transport_mode,
+                "wire_steps": [],
+                "peer_config": peer_cfg,
+                "target_overrides": t_over,
+                "oracle_expectations": exp,
+                "seed": case_index,
+            }
+        else:
+            chosen = bfs_std + [op for op in std_ops if op not in bfs_std][: max(0, 2 - len(bfs_std))]
+    elif special_ops and rng.random() < 0.20:
         base_sp = rng.choice(special_ops)
         peer_cfg = dict(base_sp.peer_config)
         t_over = dict(base_sp.target_overrides)
@@ -554,17 +586,18 @@ def generate_s6_evolved_case(
             "seed": case_index,
         }
 
-    depth = 2 if rng.random() < 0.65 else 3
-    if seed_pool and rng.random() < 0.55:
-        fav_id = rng.choice(seed_pool).get("operator_id", "")
-        fav_op = S6_OPERATORS.get(fav_id)
-        if fav_op is not None and fav_op.transport_mode == "standard_wire_and_shm":
-            others = [op for op in std_ops if op.operator_id != fav_op.operator_id]
-            chosen = [fav_op] + rng.sample(others, k=min(depth - 1, len(others)))
+    if not chosen_op_ids:
+        depth = 2 if rng.random() < 0.65 else 3
+        if seed_pool and rng.random() < 0.55:
+            fav_id = rng.choice(seed_pool).get("operator_id", "")
+            fav_op = S6_OPERATORS.get(fav_id)
+            if fav_op is not None and fav_op.transport_mode == "standard_wire_and_shm":
+                others = [op for op in std_ops if op.operator_id != fav_op.operator_id]
+                chosen = [fav_op] + rng.sample(others, k=min(depth - 1, len(others)))
+            else:
+                chosen = rng.sample(std_ops, k=min(depth, len(std_ops)))
         else:
             chosen = rng.sample(std_ops, k=min(depth, len(std_ops)))
-    else:
-        chosen = rng.sample(std_ops, k=min(depth, len(std_ops)))
 
     combined_wire: list[dict[str, Any]] = []
     combined_peer: dict[str, Any] = {}

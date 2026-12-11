@@ -426,15 +426,54 @@ def generate_s2_evolved_case(
     case_index: int,
     rmws: list[str],
     seed_pool: list[dict[str, Any]] | None = None,
+    chosen_op_ids: Sequence[str] | None = None,
+    rmw_override: str | None = None,
 ) -> dict[str, Any]:
     """Synthesize a conflict-free Depth-2/3 compositional S2 QoS/ResourceLimits/Keyed-Instance sequence."""
-    rmw = rng.choice(rmws)
+    rmw = str(rmw_override) if rmw_override else rng.choice(rmws)
     other_rmws = [r for r in rmws if r != rmw] or [rmw]
     wire_ops = [op for op in S2_OPERATORS.values() if op.qos_mode == "standard_sedp_rxo_and_key_flood"]
     mode_ops = [op for op in S2_OPERATORS.values() if op.qos_mode != "standard_sedp_rxo_and_key_flood"]
 
-    # 25% of evolved cases explore parameterized history/XML/CFT boundaries (varied depth/burst/cross-RMW)
-    if mode_ops and rng.random() < 0.25:
+    # Deterministic BFS frontier override when chosen_op_ids is provided
+    if chosen_op_ids:
+        bfs_ops = [S2_OPERATORS[oid] for oid in chosen_op_ids if oid in S2_OPERATORS]
+        bfs_wire = [op for op in bfs_ops if op.qos_mode == "standard_sedp_rxo_and_key_flood"]
+        if len(bfs_wire) >= 2:
+            chosen = bfs_wire[:3]
+        elif bfs_ops and bfs_ops[0].qos_mode != "standard_sedp_rxo_and_key_flood":
+            base_m = bfs_ops[0]
+            p_cfg = dict(base_m.peer_config)
+            peer_rmw = other_rmws[0] if base_m.cross_rmw_peer else rmw
+            chain_lbl = "+".join(op.operator_id for op in bfs_ops)
+            if base_m.qos_mode == "history_retention_and_late_joiner" and p_cfg.get("submode") in (
+                "transient_local_late_joiner",
+                "cross_rmw_transient_local",
+            ):
+                new_depth = [2, 3, 6, 10][case_index % 4]
+                new_tot = new_depth + [7, 12, 18][case_index % 3]
+                p_cfg["depth"] = new_depth
+                p_cfg["publish_total"] = new_tot
+            return {
+                "case_index": case_index,
+                "depth": len(bfs_ops),
+                "operator_id": base_m.operator_id,
+                "operator_chain": chain_lbl,
+                "family": base_m.family,
+                "capabilities": list(dict.fromkeys(c for op in bfs_ops for c in op.capabilities)),
+                "target_id": base_m.target_id,
+                "rmw": rmw,
+                "peer_rmw": peer_rmw,
+                "qos_mode": base_m.qos_mode,
+                "wire_steps": [],
+                "peer_config": p_cfg,
+                "target_overrides": dict(base_m.target_overrides),
+                "oracle_expectations": dict(base_m.oracle_expectations),
+                "seed": case_index,
+            }
+        else:
+            chosen = bfs_wire + [op for op in wire_ops if op not in bfs_wire][: max(0, 2 - len(bfs_wire))]
+    elif mode_ops and rng.random() < 0.25:
         base_m = rng.choice(mode_ops)
         p_cfg = dict(base_m.peer_config)
         peer_rmw = rng.choice(other_rmws) if base_m.cross_rmw_peer else rmw
@@ -466,17 +505,18 @@ def generate_s2_evolved_case(
             "seed": case_index,
         }
 
-    depth = 2 if rng.random() < 0.65 else 3
-    if seed_pool and rng.random() < 0.55:
-        fav_id = rng.choice(seed_pool).get("operator_id", "")
-        fav_op = S2_OPERATORS.get(fav_id)
-        if fav_op is not None and fav_op.qos_mode == "standard_sedp_rxo_and_key_flood":
-            others = [op for op in wire_ops if op.operator_id != fav_op.operator_id]
-            chosen = [fav_op] + rng.sample(others, k=min(depth - 1, len(others)))
+    if not chosen_op_ids:
+        depth = 2 if rng.random() < 0.65 else 3
+        if seed_pool and rng.random() < 0.55:
+            fav_id = rng.choice(seed_pool).get("operator_id", "")
+            fav_op = S2_OPERATORS.get(fav_id)
+            if fav_op is not None and fav_op.qos_mode == "standard_sedp_rxo_and_key_flood":
+                others = [op for op in wire_ops if op.operator_id != fav_op.operator_id]
+                chosen = [fav_op] + rng.sample(others, k=min(depth - 1, len(others)))
+            else:
+                chosen = rng.sample(wire_ops, k=min(depth, len(wire_ops)))
         else:
             chosen = rng.sample(wire_ops, k=min(depth, len(wire_ops)))
-    else:
-        chosen = rng.sample(wire_ops, k=min(depth, len(wire_ops)))
 
     combined_wire: list[dict[str, Any]] = []
     combined_over: dict[str, Any] = {}

@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Mapping
 
+from r2f.core.bfs_frontier import FrontierBFSScheduler, allocate_domain_in_bucket
 from r2f.core.pipeline import (
     ArtifactDiet,
     UnifiedCandidateLedger,
@@ -23,6 +24,7 @@ from r2f.core.taxonomy import compute_taxonomy_coverage
 
 from .module import register as register_s5
 from .mutators import (
+    S5_BFS_PRIMITIVES,
     available_s5_operators,
     generate_evolved_case,
     get_s5_operator,
@@ -162,6 +164,7 @@ def run_s5_cycle(
     stop_on_anomaly: bool = False,
     resume_from: Path | None = None,
     source_manifest: Mapping[str, Any] | None = None,
+    domain_pool_size: int | None = None,
     carrier=None,
 ) -> dict[str, Any]:
     """Execute or plan an S5 wire CDR fuzzing cycle (Depth-1 BFS -> Depth-2+ evolution)."""
@@ -194,12 +197,15 @@ def run_s5_cycle(
 
     # Effective caps
     profile_max_inputs = profile.get("budget", {}).get("max_inputs")
-    effective_max_inputs = (
-        int(max_inputs)
-        if max_inputs is not None
-        else (int(profile_max_inputs) if profile_max_inputs is not None else len(depth1_plan))
-    )
-    if not continuous_evolution:
+    if max_inputs is not None and int(max_inputs) <= 0 and continuous_evolution:
+        effective_max_inputs: int | None = None
+    else:
+        effective_max_inputs = (
+            int(max_inputs)
+            if max_inputs is not None
+            else (int(profile_max_inputs) if profile_max_inputs is not None else len(depth1_plan))
+        )
+    if not continuous_evolution and effective_max_inputs is not None:
         depth1_plan = depth1_plan[:effective_max_inputs]
 
     sub_duration = float(profile.get("runtime", {}).get("sub_duration_sec", 3.6))
@@ -210,17 +216,21 @@ def run_s5_cycle(
     completed_depth1: set[int] = set()
     evolution_idx = 0
     executed_capabilities: set[str] = set()
+    known_coarse_keys: set[str] = set()
+    bfs = FrontierBFSScheduler(S5_BFS_PRIMITIVES, rmws, max_depth=3)
     if resume_from is not None and Path(resume_from).is_file():
         ckpt = json.loads(Path(resume_from).read_text(encoding="utf-8"))
         if ckpt.get("schema") == S5_CHECKPOINT_SCHEMA:
             completed_depth1 = set(int(i) for i in ckpt.get("completed_depth1_indices", []))
             evolution_idx = int(ckpt.get("next_evolution_index", 0))
             executed_capabilities.update(ckpt.get("covered_capabilities", []))
+            known_coarse_keys.update(str(k) for k in (ckpt.get("known_coarse_keys") or []))
+            bfs.load_checkpoint(ckpt.get("bfs_state"))
 
     rng = random.Random(int(seed) + 1337)
-    for _ in range(evolution_idx):
-        # Advance deterministic RNG to resumed evolution index
-        generate_evolved_case(rng, evolution_index=0, rmws=rmws, seed=seed)
+    if bfs.seen_count == 0:
+        for _ in range(evolution_idx):
+            generate_evolved_case(rng, evolution_index=0, rmws=rmws, seed=seed)
 
     ledger = UnifiedCandidateLedger(
         module_id="s5",
@@ -234,9 +244,11 @@ def run_s5_cycle(
     stop_reason = "execute_false_planned_only" if not execute else "plan_exhausted"
     depth1_completed_now = 0
     depth2_executed_now = 0
+    depth3_executed_now = 0
     turbo_batches_executed = 0
     turbo_steps_executed = 0
     turbo_isolated_confirmations = 0
+    turbo_template_miss_count = 0
 
     def _save_checkpoint(status_label: str) -> None:
         ckpt_payload = {
@@ -251,6 +263,8 @@ def run_s5_cycle(
             "executed_count": len(executed_results),
             "formal_root_cause_count": ledger.formal_root_cause_count,
             "covered_capabilities": sorted(executed_capabilities),
+            "known_coarse_keys": sorted(known_coarse_keys),
+            "bfs_state": bfs.to_checkpoint(),
             "elapsed_sec": round(time.monotonic() - started, 4),
         }
         _atomic_json(out / "checkpoint.json", ckpt_payload)
@@ -262,7 +276,18 @@ def run_s5_cycle(
                 completed_depth1.add(d1_idx)
                 return {**item, "case_index": global_idx, "_depth1_idx": d1_idx}
         if continuous_evolution:
-            evo = generate_evolved_case(rng, evolution_index=evolution_idx, rmws=rmws, seed=seed)
+            fc = bfs.next_candidate()
+            evo = generate_evolved_case(
+                rng,
+                evolution_index=evolution_idx,
+                rmws=rmws,
+                seed=seed,
+                rmw_override=fc.rmw if fc is not None else None,
+                bfs_ops=fc.ops if fc is not None else None,
+                depth_override=fc.depth if fc is not None else None,
+            )
+            if fc is not None:
+                evo["_bfs_ops"] = list(fc.ops)
             evolution_idx += 1
             return {**evo, "case_index": global_idx}
         return None
@@ -271,7 +296,7 @@ def run_s5_cycle(
         global_idx = 0
         turbo_pair_cursor = 0
         while True:
-            if len(executed_results) >= effective_max_inputs:
+            if effective_max_inputs is not None and len(executed_results) >= effective_max_inputs:
                 stop_reason = "max_inputs_reached" if continuous_evolution else "plan_exhausted"
                 break
             if max_seconds is not None and (time.monotonic() - started) >= float(max_seconds):
@@ -290,10 +315,13 @@ def run_s5_cycle(
                 turbo_pair_cursor += 1
                 batch_rmw = rmws[pair_idx % len(rmws)]
                 batch_msg = turbo_msg_types[(pair_idx // len(rmws)) % len(turbo_msg_types)]
-                remain = effective_max_inputs - len(executed_results)
+                turbo_rels = list(profile.get("turbo_reliabilities") or profile.get("reliabilities") or ["reliable"])
+                batch_rel = str(turbo_rels[(pair_idx // max(1, len(rmws) * len(turbo_msg_types))) % len(turbo_rels)])
+                remain = (effective_max_inputs - len(executed_results)) if effective_max_inputs is not None else turbo_batch_size
                 bsize = min(turbo_batch_size, remain)
                 batch_items: list[dict[str, Any]] = []
                 for _ in range(bsize):
+                    fc = bfs.next_candidate(rmw_filter=batch_rmw)
                     evo = generate_evolved_case(
                         rng,
                         evolution_index=evolution_idx,
@@ -301,46 +329,65 @@ def run_s5_cycle(
                         seed=seed,
                         msg_type_override=batch_msg,
                         rmw_override=batch_rmw,
+                        bfs_ops=fc.ops if fc is not None else None,
+                        depth_override=fc.depth if fc is not None else None,
                     )
+                    evo["reliability"] = batch_rel
+                    if fc is not None:
+                        evo["_bfs_ops"] = list(fc.ops)
                     evolution_idx += 1
                     batch_items.append(evo)
 
                 services_b = registry.get_services("wire.cdr_payload_bounds.fuzz_v1")
-                batch_domain = ((int(domain_id) + global_idx) % 100) + 100
+                batch_domain = allocate_domain_in_bucket(domain_id, global_idx, pool_size=domain_pool_size)
                 batch_res = services_b.carrier.apply_batch_turbo(
                     batch_items,
                     rmw=batch_rmw,
                     msg_type=batch_msg,
                     domain_id=batch_domain,
+                    reliability=batch_rel,
                     ros_setup=ros_setup,
                     idl_overlay_setup=idl_overlay_setup,
                     malloc_perturb=malloc_perturb,
                 )
                 turbo_batches_executed += 1
+                if not batch_res.get("template_captured"):
+                    turbo_template_miss_count += 1
                 suspicious_item: dict[str, Any] | None = None
                 for st in batch_res.get("steps") or []:
                     sidx = int(st["step_index"])
                     b_item = batch_items[sidx]
                     turbo_steps_executed += 1
                     if st.get("suspicious"):
-                        suspicious_item = {**b_item, "case_index": global_idx}
+                        suspicious_item = {
+                            **b_item,
+                            "reliability": batch_rel,
+                            "case_index": global_idx,
+                            "turbo_suspicious_reasons": list(st.get("suspicious_reasons") or []),
+                        }
                         break
                     # Record lightweight turbo clean-pass entry (aligned with 7-module pipeline schema)
                     executed_capabilities.update(b_item.get("capabilities") or [])
-                    depth2_executed_now += 1
+                    b_depth = int(b_item.get("depth", 2))
+                    if b_depth >= 3:
+                        depth3_executed_now += 1
+                    else:
+                        depth2_executed_now += 1
                     tpl_ok = bool(batch_res.get("template_captured"))
                     health_ok = bool(st.get("health_ok"))
                     executed_results.append({
                         "case_index": global_idx,
-                        "depth": 2,
+                        "depth": b_depth,
                         "turbo_batched": True,
+                        "case_elapsed_sec": round(float(batch_res.get("elapsed_sec", 0.0)) / max(1, len(batch_res.get("steps") or [])), 4),
+                        "campaign_elapsed_sec": round(time.monotonic() - started, 4),
                         "target_id": b_item["target_id"],
                         "operator_id": b_item["operator_id"],
                         "operator_chain": b_item["operator_chain"],
                         "family": b_item["family"],
                         "rmw": batch_rmw,
                         "mode": "persistent_turbo",
-                        "reliability": "reliable",
+                        "reliability": batch_rel,
                         "domain_id": batch_domain,
                         "facts": {
                             "preconditions_passed": tpl_ok,
@@ -429,7 +476,7 @@ def run_s5_cycle(
             safe_op = str(item.get("operator_chain", item["operator_id"])).replace(".", "_").replace("/", "_").replace("->", "_")[:48]
             case_dir = out / "cases" / f"case-{global_idx:04d}-{safe_op}-{item['rmw']}"
             case_dir.mkdir(parents=True, exist_ok=True)
-            case_domain = ((int(domain_id) + global_idx) % 100) + 100
+            case_domain = allocate_domain_in_bucket(domain_id, global_idx, pool_size=domain_pool_size)
 
             prepared = services.mutation_provider.prepare(scenario)
             exec_ctx: dict[str, Any] = {
@@ -448,6 +495,7 @@ def run_s5_cycle(
             if malloc_perturb is not None:
                 exec_ctx["malloc_perturb"] = malloc_perturb
 
+            case_started = time.monotonic()
             raw_bundle = services.carrier.apply(scenario, prepared, execution=exec_ctx)
             facts = services.fact_producer.produce(raw_bundle)
             verdict = services.oracle.evaluate(scenario, facts)
@@ -459,13 +507,28 @@ def run_s5_cycle(
                 raw_sha256 = _apply_artifact_diet_to_raw_file(raw_path, raw_bundle["raw"], keep_full=False)
                 facts["raw_sha256"] = raw_sha256
 
+            case_elapsed = round(time.monotonic() - case_started, 4)
+            campaign_elapsed = round(time.monotonic() - started, 4)
+            item_depth = int(item.get("depth", 1))
             if facts.get("injection_performed"):
                 executed_capabilities.update(item.get("capabilities") or [])
+                if item.get("_bfs_ops"):
+                    bfs.register_observation(
+                        depth=item_depth,
+                        ops=list(item["_bfs_ops"]),
+                        is_anomaly=is_anomaly,
+                        side_channel_novel=bool(
+                            int(facts.get("rss_delta_kb") or 0) >= 8192
+                            or int(facts.get("injected_delivery_count", 0)) > 0
+                        ),
+                    )
 
-            if item.get("depth", 1) == 1:
+            if item_depth == 1:
                 depth1_completed_now += 1
-            else:
+            elif item_depth == 2:
                 depth2_executed_now += 1
+            else:
+                depth3_executed_now += 1
 
             capsule_path = case_dir / "capsule.json"
             capsule = {
@@ -514,6 +577,8 @@ def run_s5_cycle(
                 "mode": item.get("mode", "single_shot"),
                 "reliability": item["reliability"],
                 "domain_id": case_domain,
+                "case_elapsed_sec": case_elapsed,
+                "campaign_elapsed_sec": campaign_elapsed,
                 "capsule_path": str(capsule_path),
                 "raw_path": str(raw_path),
                 "raw_sha256": raw_sha256,
@@ -524,6 +589,7 @@ def run_s5_cycle(
 
             if verdict.get("candidate_eligible"):
                 ckey = derive_s5_candidate_key(facts, verdict)
+                known_coarse_keys.add(ckey.coarse_key)
                 cand = {
                     "candidate_id": f"s5-{global_idx:04d}-{item['operator_id']}-{item['rmw']}",
                     "module_id": "s5",
@@ -620,9 +686,11 @@ def run_s5_cycle(
             "executed": sum(1 for r in executed_results if r["facts"].get("injection_performed")),
             "depth1_executed": depth1_completed_now,
             "depth2_executed": depth2_executed_now,
+            "depth3_executed": depth3_executed_now,
             "turbo_batches_executed": turbo_batches_executed,
             "turbo_steps_executed": turbo_steps_executed,
             "turbo_isolated_confirmations": turbo_isolated_confirmations,
+            "turbo_template_miss_count": turbo_template_miss_count,
             "effective_cases_per_min": round((len(executed_results) / elapsed) * 60.0, 2) if elapsed > 0 else 0.0,
         },
         "formal_root_cause_count": ledger.formal_root_cause_count,
