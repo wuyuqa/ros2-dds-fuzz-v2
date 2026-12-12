@@ -955,6 +955,20 @@ def generate_evolved_case(
     if add_iqos:
         caps.append("S5.B4.inline_qos_key_hash")
 
+    # Only mark expect_invalid=True when the composed spec applies a provably malformed wire,
+    # encapsulation, fragmentation, inline-QoS, or key-flag violation. Pure byte/u32 edits on
+    # plain CDR_LE DATA or valid data_frag_split may validly alter string/numeric values
+    # (e.g. 'SEED' -> 'SDED') without violating CDR syntax; real crashes, corruption, bound
+    # violations, DoS, and RSS spikes are still caught unconditionally by S5Oracle Rules 1-4.
+    data_flags_val = int(l2.get("data_flags", FLAG_ENDIAN_LE | FLAG_DATA_PRESENT))
+    expect_invalid = bool(
+        encap_choice is not None
+        or submsg_mode in ("data_frag_ooo_gap", "data_frag_conflict", "data_frag_burst")
+        or transform in ("truncate", "prepend_dheader")
+        or (add_iqos and not bool(l2.get("iqos_sentinel", True)))
+        or bool(data_flags_val & FLAG_KEY_PRESENT)
+    )
+
     family = "S5.B5" if submsg_mode != "data" else ("S5.B1" if encap_choice else "S5.B2")
     return {
         "depth": depth_val,
@@ -964,7 +978,7 @@ def generate_evolved_case(
         "capabilities": caps,
         "target_id": WIRE_CDR_BOUNDS_TARGET if family != "S5.B1" else WIRE_CDR_INTEROP_TARGET,
         "msg_type": msg_type,
-        "expect_invalid": True,
+        "expect_invalid": expect_invalid,
         "rmw": rmw,
         "reliability": reliability,
         "mode": mode,

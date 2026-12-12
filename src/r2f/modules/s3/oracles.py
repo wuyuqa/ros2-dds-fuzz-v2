@@ -33,7 +33,7 @@ def _is_expected_unauth_rtps_window_advance(facts: Mapping[str, Any]) -> bool:
     """
     if facts.get("sub_timed_out") or facts.get("pub_timed_out"):
         return False
-    if str(facts.get("target_direction", "reader")) != "reader":
+    if str(facts.get("target_direction", "reader")) not in ("reader", "both"):
         return False
     sub_cpu = facts.get("sub_cpu_delta_ticks")
     pub_cpu = facts.get("pub_cpu_delta_ticks")

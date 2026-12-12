@@ -61,6 +61,32 @@ def is_unified_suite_profile(profile):
     return isinstance(profile, dict) and profile.get("schema_version") == UNIFIED_SUITE_SCHEMA
 
 
+def plan_parallel_worker_bins(jobs: list[dict], workers: int) -> list[list[dict]]:
+    """Pack module jobs into balanced worker bins via LPT, ordered shortest-first within each bin.
+
+    Longest-Processing-Time-first packing balances total runtime across parallel workers so heavy
+    deep-stateful modules (e.g. S5/S3/S8) are never straggler-clipped by ``suite_deadline``.
+    Running each bin's assigned jobs in ascending duration order completes fast-saturating Depth-1
+    modules first for stronger early/anytime discovery curves without sacrificing utilization.
+    """
+    if not jobs:
+        return []
+    n_bins = max(1, min(int(workers), len(jobs)))
+    loads = [0.0] * n_bins
+    bins: list[list[dict]] = [[] for _ in range(n_bins)]
+    ordered = sorted(
+        jobs,
+        key=lambda j: (-(float(j.get("mod_max_sec") or 0.0)), int(j.get("idx", 0))),
+    )
+    for job in ordered:
+        bi = min(range(n_bins), key=lambda i: (loads[i], i))
+        loads[bi] += float(job.get("mod_max_sec") or 0.0)
+        bins[bi].append(job)
+    for bi in range(n_bins):
+        bins[bi].sort(key=lambda j: (float(j.get("mod_max_sec") or 0.0), int(j.get("idx", 0))))
+    return bins
+
+
 def _atomic_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
@@ -180,7 +206,16 @@ def main(argv=None):
         }
 
         # Pre-validate all module specs & compute strict disjoint domain buckets when workers > 1
-        total_weight = sum(float(m.get("max_seconds") or 180.0) for m in module_entries) or float(n_mods)
+        # Under unified --time-budget / --max-wall-seconds, default to strictly equal runtime per
+        # module (no hand-tuned per-module weights) so scheduler behavior is evaluated cleanly at
+        # the whole-tool level without static config bias.
+        explicit_weights = any(m.get("time_weight") is not None for m in module_entries)
+        total_weight = (
+            sum(float(m.get("time_weight") or 1.0) for m in module_entries)
+            if explicit_weights
+            else float(n_mods)
+        )
+        equal_waves = max(1, math.ceil(n_mods / float(workers)))
         bucket_span = max(8, min(18, 128 // n_mods)) if int(args.workers) > 1 else None
         prepared_jobs: list[dict] = []
         domain_buckets: dict[str, dict] = {}
@@ -209,9 +244,14 @@ def main(argv=None):
 
             mod_max_sec = mod_spec.get("max_seconds")
             if effective_wall_seconds is not None:
-                weight = float(mod_spec.get("max_seconds") or 180.0)
-                scaled_total = float(effective_wall_seconds) * float(workers)
-                alloc_sec = max(5.0, scaled_total * (weight / total_weight))
+                if explicit_weights:
+                    weight = float(mod_spec.get("time_weight") or 1.0)
+                    scaled_total = float(effective_wall_seconds) * float(workers)
+                    alloc_sec = max(5.0, scaled_total * (weight / total_weight))
+                else:
+                    # Strictly equal runtime per module across ceil(N / workers) parallel waves,
+                    # guaranteeing every module runs the exact same duration with zero clipping.
+                    alloc_sec = max(5.0, float(effective_wall_seconds) / float(equal_waves))
                 if time_budget_mode:
                     mod_max_sec = min(float(effective_wall_seconds), alloc_sec)
                 else:
@@ -270,7 +310,11 @@ def main(argv=None):
             return job["idx"], res
 
         raw_job_results: dict[int, dict] = {}
+        worker_schedule: list[list[dict]] = []
         if workers <= 1:
+            worker_schedule = [[
+                {"module_id": j["mid"], "allocated_sec": j["mod_max_sec"]} for j in prepared_jobs
+            ]]
             for job in prepared_jobs:
                 if suite_deadline is not None and args.execute and time.monotonic() >= suite_deadline:
                     break
@@ -278,11 +322,26 @@ def main(argv=None):
                 if not j_res.get("_skipped_deadline"):
                     raw_job_results[j_idx] = j_res
         else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                fut_map = {pool.submit(_exec_mod_job, job): job for job in prepared_jobs}
-                for fut in concurrent.futures.as_completed(fut_map):
-                    j_idx, j_res = fut.result()
+            planned_bins = plan_parallel_worker_bins(prepared_jobs, workers)
+            worker_schedule = [
+                [{"module_id": j["mid"], "allocated_sec": j["mod_max_sec"]} for j in b]
+                for b in planned_bins
+            ]
+
+            def _exec_worker_bin(bin_jobs: list[dict]) -> list[tuple[int, dict]]:
+                out_list: list[tuple[int, dict]] = []
+                for job in bin_jobs:
+                    if suite_deadline is not None and args.execute and time.monotonic() >= suite_deadline:
+                        break
+                    j_idx, j_res = _exec_mod_job(job)
                     if not j_res.get("_skipped_deadline"):
+                        out_list.append((j_idx, j_res))
+                return out_list
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(planned_bins)) as pool:
+                futs = [pool.submit(_exec_worker_bin, b) for b in planned_bins]
+                for fut in concurrent.futures.as_completed(futs):
+                    for j_idx, j_res in fut.result():
                         raw_job_results[j_idx] = j_res
 
         module_cycles = []
@@ -415,6 +474,7 @@ def main(argv=None):
             "time_budget_mode": time_budget_mode,
             "wall_elapsed_sec": suite_wall_elapsed,
             "domain_buckets": domain_buckets,
+            "worker_schedule": worker_schedule,
             "status": "stopped",
             "stop_reason": suite_stop,
             "total_selected": total_selected,

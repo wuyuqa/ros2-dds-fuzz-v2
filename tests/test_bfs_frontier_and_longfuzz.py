@@ -248,3 +248,128 @@ def test_time_budget_workers_plan_and_discovery_curve(tmp_path: Path):
     assert curve["by_depth_first_discovery"] == {"d1": 1, "d2": 0, "d3_plus": 1}
     assert curve["time_to_first_rc_sec"] == 5.0
     assert curve["time_to_last_rc_sec"] == 22.5
+
+
+@pytest.mark.s3
+def test_s3_oracle_denoises_target_direction_both_unauth_window_advance():
+    from r2f.modules.s3.oracles import S3Oracle
+
+    oracle = S3Oracle()
+    base_facts = {
+        "operator_id": "s3.bfs.heartbeat_wrap+acknack_bounds",
+        "operator_chain": "s3.bfs.heartbeat_wrap+acknack_bounds",
+        "family": "S3.B1",
+        "rmw": "rmw_cyclonedds_cpp",
+        "target_direction": "both",
+        "preconditions": {"passed": True},
+        "injected_submessage_kinds": ["ACKNACK", "HEARTBEAT"],
+        "health_probe_passed": False,
+        "health_received_count": 0,
+        "pub_timed_out": False,
+        "sub_timed_out": False,
+        "pub_cpu_delta_ticks": 0,
+        "sub_cpu_delta_ticks": 1,
+        "pub_dds_error_detected": False,
+        "sub_dds_error_detected": False,
+        "liveliness_not_alive_callback_count": 0,
+    }
+    # Pure unauthenticated window advance with zero objective fault signals -> pass
+    v_clean = oracle.evaluate(None, dict(base_facts))
+    assert v_clean["verdict"] == "pass"
+    assert v_clean["candidate_eligible"] is False
+    assert v_clean["expected_protocol_behavior"] == "unauthenticated_rtps_window_advance"
+
+    # Real DDS error log or timeout or crash on target_direction="both" -> STILL anomaly
+    v_err = oracle.evaluate(None, {**base_facts, "sub_dds_error_detected": True})
+    assert v_err["verdict"] == "anomaly"
+    assert v_err["candidate_eligible"] is True
+
+    v_crash = oracle.evaluate(None, {**base_facts, "pub_signal_crash": True, "pub_signal": "SIGABRT"})
+    assert v_crash["verdict"] == "anomaly"
+    assert v_crash["rule_id"] == "delivery.endpoint_signal_crash"
+
+
+@pytest.mark.s5
+def test_s5_composed_expect_invalid_excludes_valid_cdr_flip_or_tamper():
+    import random
+    from r2f.modules.s5.mutators import FLAG_KEY_PRESENT, generate_evolved_case
+
+    # Find a deterministic RNG seed where default data_flags (no FLAG_KEY_PRESENT) is chosen
+    sc_flip = None
+    for s in range(32):
+        cand = generate_evolved_case(
+            random.Random(s),
+            evolution_index=0,
+            rmws=["rmw_fastrtps_cpp"],
+            msg_type_override="ParameterDescriptor",
+            rmw_override="rmw_fastrtps_cpp",
+            bfs_ops=["l3:flip_bytes"],
+        )
+        l2 = cand["mutation_spec"]["layer2"]
+        if not (int(l2.get("data_flags", 0)) & FLAG_KEY_PRESENT):
+            sc_flip = cand
+            break
+    assert sc_flip is not None
+    assert sc_flip["expect_invalid"] is False
+
+    # Pure u32 overwrite on clean data_frag_split with valid CDR_LE -> expect_invalid=False
+    sc_split_u32 = generate_evolved_case(
+        random.Random(7),
+        evolution_index=1,
+        rmws=["rmw_fastrtps_cpp"],
+        msg_type_override="ParameterEvent",
+        rmw_override="rmw_fastrtps_cpp",
+        bfs_ops=["l2:data_frag_split", "l3:tamper_u32"],
+    )
+    assert sc_split_u32["expect_invalid"] is False
+
+    # Encapsulation mismatch, truncation, DHEADER, or malformed fragmentation -> expect_invalid=True
+    for ops in (
+        ["l3:flip_bytes", "encap:0000"],
+        ["l3:flip_bytes", "encap:0009"],
+        ["l3:truncate"],
+        ["l3:prepend_dheader"],
+        ["l2:data_frag_conflict"],
+        ["l2:data_frag_burst"],
+        ["l2:data_frag_ooo_gap"],
+    ):
+        sc = generate_evolved_case(
+            random.Random(7),
+            evolution_index=2,
+            rmws=["rmw_cyclonedds_cpp"],
+            msg_type_override="UInt8MultiArray",
+            rmw_override="rmw_cyclonedds_cpp",
+            bfs_ops=ops,
+        )
+        assert sc["expect_invalid"] is True, f"expected expect_invalid=True for {ops}"
+
+
+@pytest.mark.s8
+def test_unified_suite_equal_time_allocation_and_lpt_bins():
+    import importlib.util
+    import math
+
+    suite_path = REPO_ROOT / "config" / "unified_fuzz" / "profiles" / "r2f-unified-7mod-suite.json"
+    suite = json.loads(suite_path.read_text(encoding="utf-8"))
+    mods = suite["modules"]
+    # Unbiased default suite must not hardcode per-module time_weight overrides
+    assert all("time_weight" not in m for m in mods)
+
+    spec = importlib.util.spec_from_file_location("run_fuzz_campaign", REPO_ROOT / "scripts" / "run_fuzz_campaign.py")
+    drv = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(drv)
+
+    wall_sec = 3600.0
+    workers = 3
+    waves = math.ceil(len(mods) / float(workers))
+    equal_alloc = wall_sec / float(waves)
+    jobs = [{"idx": idx, "mid": m["module_id"], "mod_max_sec": equal_alloc} for idx, m in enumerate(mods)]
+
+    bins = drv.plan_parallel_worker_bins(jobs, workers=workers)
+    assert len(bins) == 3
+    # Every module receives identical runtime (1200s = 20m) and zero worker exceeds wall_sec
+    assert all(j["mod_max_sec"] == pytest.approx(1200.0) for b in bins for j in b)
+    assert all(sum(j["mod_max_sec"] for j in b) <= wall_sec + 1e-6 for b in bins)
+    assert sorted(len(b) for b in bins) == [2, 2, 3]
+
