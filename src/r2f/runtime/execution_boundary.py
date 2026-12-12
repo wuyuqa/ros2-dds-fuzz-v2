@@ -448,21 +448,23 @@ def _source():
 
 
 def _same_source(expected):
+    from r2f.campaign.identity import source_identity_admitted
     current = _source()
-    if (current.get('source_frozen') is not True or
+    if (not source_identity_admitted(current) or
             any(current.get(key) != expected.get(key) for key in ('head', 'source_repo', 'behavior_tree_sha256'))):
         raise BoundaryError('source_not_frozen_or_identity_changed')
     return current
 
 
 def _formal_identity(config):
+    from r2f.campaign.identity import source_identity_admitted
     from r2f.core import Registry
     from r2f.core.evidence import canonical_hash
     from r2f.core.replay import ReplayCapsule
     from r2f.core.scenario import Scenario
     from r2f.modules.s1.module import register, register_exploratory
     expected = config.get('source_manifest')
-    if not isinstance(expected, dict) or expected.get('source_frozen') is not True:
+    if not source_identity_admitted(expected):
         raise BoundaryError('source_frozen_required')
     current = _same_source(expected)
     if config.get('expected_head') != current['head'] or Path(config.get('source_repo', '')).resolve() != REPO:

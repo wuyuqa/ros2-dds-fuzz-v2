@@ -220,13 +220,15 @@ class _Parser:
         raise FilterGuardError('expression_syntax', 'operand_expected:' + str(value))
 
 
-def validate_filter(expression, parameters=None, field_types=None):
+def validate_filter(expression, parameters=None, field_types=None, *, passthrough_invalid=False):
     """Validate a single filter specification without touching a DDS entity.
 
     Returns a dict with ``ok`` and, on rejection, the layer-specific guard
     fields.  ``field_types`` is optional; when supplied it is the caller's
     declared ROS message schema and unknown fields are rejected rather than
-    guessed.
+    guessed. When ``passthrough_invalid=True``, parser/schema rejections are
+    recorded as ``parser_warning`` and allowed through to exercise SUT error
+    handling via public APIs.
     """
     parameters = [] if parameters is None else parameters
     checked = ['expression_type', 'parameter_type', 'expression_syntax',
@@ -242,12 +244,24 @@ def validate_filter(expression, parameters=None, field_types=None):
         return _fail('parameter_type', 'parameters_must_be_list_of_str',
                      parameter_types=[type(item).__name__ for item in list(parameters or [])],
                      layers_checked=checked)
+
+    def _maybe_passthrough(failure):
+        if not passthrough_invalid:
+            return failure
+        return receipt('filter_validation', ok=True, enabled=bool(normalized),
+                       expression=expression, parameters=list(parameters),
+                       passthrough_invalid=True, parser_warning=failure,
+                       filter_false_implies_unmatch=False,
+                       conformance_claim=False,
+                       validation_scope='passthrough_invalid_unvalidated',
+                       layers_checked=checked)
+
     if not normalized:
         if parameters:
-            return _fail('parameter_unexpected',
+            return _maybe_passthrough(_fail('parameter_unexpected',
                          'parameters_with_empty_expression',
                          parameter_count=len(parameters),
-                         layers_checked=checked)
+                         layers_checked=checked))
         return receipt('filter_validation', ok=True, enabled=False,
                        expression='', parameters=[],
                        disable_semantics='empty_expression_disables_filter',
@@ -256,8 +270,8 @@ def validate_filter(expression, parameters=None, field_types=None):
                        validation_scope='harness_subset',
                        layers_checked=checked)
     if '[' in normalized or ']' in normalized:
-        return _fail('unsupported_feature', 'index_or_collection_syntax',
-                     layers_checked=checked)
+        return _maybe_passthrough(_fail('unsupported_feature', 'index_or_collection_syntax',
+                     layers_checked=checked))
     try:
         parsed = _Parser(normalized, field_types).parse()
     except FilterGuardError as exc:
@@ -265,16 +279,16 @@ def validate_filter(expression, parameters=None, field_types=None):
                       conformance_claim=False,
                       validation_scope='harness_subset',
                       layers_checked=checked)
-        return value
+        return _maybe_passthrough(value)
     maximum = len(parameters) - 1
     bad = sorted({index for index in parsed['parameters']
                   if index > maximum or index < 0})
     if bad:
-        return _fail('parameter_index', 'parameter_index_out_of_range',
+        return _maybe_passthrough(_fail('parameter_index', 'parameter_index_out_of_range',
                      indices=bad, parameter_count=len(parameters),
                      conformance_claim=False,
                      validation_scope='harness_subset',
-                     layers_checked=checked)
+                     layers_checked=checked))
     used = sorted(set(parsed['parameters']))
     return receipt('filter_validation', ok=True, enabled=True,
                    expression=normalized, parameters=list(parameters),
@@ -286,14 +300,15 @@ def validate_filter(expression, parameters=None, field_types=None):
                    layers_checked=checked + ['unsupported_field'])
 
 
-def content_filter_options(expression, parameters=None, options_factory=None):
+def content_filter_options(expression, parameters=None, options_factory=None, *, passthrough_invalid=False):
     """Build rclpy ``ContentFilterOptions`` for a fresh subscription.
 
     Returns ``None`` when the expression is empty (create without CFT kwargs).
-    Raises ``FilterGuardError`` on invalid input; the caller must record the
-    guard receipt instead of creating the subscription.
+    Raises ``FilterGuardError`` on invalid input unless ``passthrough_invalid``
+    is True; the caller must record the guard receipt instead of creating the
+    subscription when validation fails.
     """
-    validation = validate_filter(expression, parameters)
+    validation = validate_filter(expression, parameters, passthrough_invalid=passthrough_invalid)
     if not validation.get('ok'):
         raise FilterGuardError(validation['layer'], validation['reason'],
                               validation.get('detail'))
@@ -621,32 +636,38 @@ class ContentFilterAdapter:
             dynamic_update_covered=False, lease_covered=False)
         return self._record(value)
 
-    def update(self, expression, parameters=None, *, field_types=None, api_event=None):
+    def update(self, expression, parameters=None, *, field_types=None, api_event=None,
+               passthrough_invalid=False):
         """Submit through the public API; distinguish API outcome from effect."""
         if self.subscription is None:
             return self._record(_fail('submission_api', 'no_attached_subscription', stage='submitted'))
-        validation = validate_filter(expression, parameters, field_types)
+        validation = validate_filter(expression, parameters, field_types,
+                                     passthrough_invalid=bool(passthrough_invalid))
         if not validation.get('ok'):
             return self._record(validation)
+        extra_meta = {}
+        if validation.get('passthrough_invalid'):
+            extra_meta['passthrough_invalid'] = True
+            extra_meta['parser_warning'] = validation.get('parser_warning')
         target = {'expression': validation['expression'],
                   'parameters': validation['parameters'], 'enabled': validation['enabled']}
         setter = getattr(self.subscription, 'set_content_filter', None)
         if not callable(setter):
             return self._record(receipt('filter_update', requested=target,
                 api_status='unavailable_api', readback_status='not_attempted',
-                applied=False, filter_effect_observed=None, hit=False))
+                applied=False, filter_effect_observed=None, hit=False, **extra_meta))
         def emit_api(stage, **fields):
             if api_event is not None:
                 api_event(stage, **fields)
-        emit_api('set_begin', requested=target)
+        emit_api('set_begin', requested=target, **extra_meta)
         try:
             setter(target['expression'], list(target['parameters']))
         except Exception as exc:
-            emit_api('set_failure', error=type(exc).__name__ + ':' + str(exc))
+            emit_api('set_failure', error=type(exc).__name__ + ':' + str(exc), **extra_meta)
             return self._record(receipt('filter_update', requested=target,
                 api_status='failed', layer='submission_rcl' if type(exc).__name__ == 'RCLError' else 'submission_api', reason='set_content_filter_failed', error=type(exc).__name__ + ':' + str(exc),
                 readback_status='not_attempted', applied=False,
-                filter_effect_observed=None, hit=False))
+                filter_effect_observed=None, hit=False, **extra_meta))
         emit_api('set_success')
         getter = getattr(self.subscription, 'get_content_filter', None)
         if not callable(getter):

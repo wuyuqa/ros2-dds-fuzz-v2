@@ -1,0 +1,37 @@
+{
+  "schema_version": "r2f.s5-fuzz-profile/v1",
+  "profile_id": "s5-wire-cdr-turbo-v1",
+  "description": "Persistent-session S5 Turbo Depth-2+ evolution profile (5-10x speedup): batches 15 non-overlapping 3-layer complex message mutations per persistent Pub+Sub session, automatically isolating any suspicious step into a standalone fresh-domain replayable capsule.",
+  "rmws": [
+    "rmw_fastrtps_cpp",
+    "rmw_cyclonedds_cpp"
+  ],
+  "reliabilities": [
+    "reliable"
+  ],
+  "operators": [],
+  "skip_depth1": true,
+  "continuous_evolution": true,
+  "persistent_turbo": true,
+  "turbo_batch_size": 15,
+  "turbo_msg_types": [
+    "ParameterEvent",
+    "DiagnosticArray",
+    "ParameterDescriptor",
+    "SolidPrimitive",
+    "NodeEntitiesInfo",
+    "FieldType",
+    "UInt8MultiArray"
+  ],
+  "artifact_diet": true,
+  "checkpoint_every": 15,
+  "budget": {
+    "max_inputs": 600,
+    "max_seconds": 360
+  },
+  "runtime": {
+    "sub_duration_sec": 3.4,
+    "ros_setup": "/opt/ros/jazzy/setup.bash",
+    "malloc_perturb": "42"
+  }
+}

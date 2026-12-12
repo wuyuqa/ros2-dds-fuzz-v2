@@ -1,0 +1,82 @@
+"""S3_RTPS_DELIVERY_TEMPORAL blackbox RTPS control & temporal fuzzing module."""
+
+from .facts import S3FactProducer
+from .module import S3Module, register
+from .mutators import (
+    S3MutationProvider,
+    S3Operator,
+    S3_OPERATORS,
+    generate_s3_evolved_case,
+    get_s3_operator,
+    materialize_s3_packets,
+)
+from .oracles import (
+    RULE_CROSS_RMW_DIFF,
+    RULE_ENDPOINT_CRASH,
+    RULE_ENDPOINT_HANG,
+    RULE_RESOURCE_SPIKE,
+    RULE_RETRANSMIT_STORM,
+    RULE_TEMPORAL_CALLBACK,
+    RULE_VISIBILITY_VIOLATION,
+    S3Oracle,
+    derive_s3_candidate_key,
+    evaluate_s3_cross_rmw_differential,
+)
+from .runner import (
+    S3_CAPSULE_SCHEMA,
+    S3_CHECKPOINT_SCHEMA,
+    S3_PROFILE_SCHEMA,
+    S3_REPLAY_SCHEMA,
+    audit_s3_replay,
+    build_s3_plan,
+    is_s3_capsule,
+    is_s3_profile,
+    is_s3_replay_report,
+    replay_s3_capsule,
+    run_s3_cycle,
+)
+from .targets import (
+    DELIVERY_CONTROL_SM_TARGET,
+    DELIVERY_TEMPORAL_QOS_TARGET,
+    S3_EXECUTION_ORDER,
+    S3_SUPPORTED_RMWS,
+    s3_targets,
+)
+
+__all__ = [
+    "DELIVERY_CONTROL_SM_TARGET",
+    "DELIVERY_TEMPORAL_QOS_TARGET",
+    "RULE_CROSS_RMW_DIFF",
+    "RULE_ENDPOINT_CRASH",
+    "RULE_ENDPOINT_HANG",
+    "RULE_RESOURCE_SPIKE",
+    "RULE_RETRANSMIT_STORM",
+    "RULE_TEMPORAL_CALLBACK",
+    "RULE_VISIBILITY_VIOLATION",
+    "S3FactProducer",
+    "S3Module",
+    "S3MutationProvider",
+    "S3Operator",
+    "S3Oracle",
+    "S3_CAPSULE_SCHEMA",
+    "S3_CHECKPOINT_SCHEMA",
+    "S3_EXECUTION_ORDER",
+    "S3_OPERATORS",
+    "S3_PROFILE_SCHEMA",
+    "S3_REPLAY_SCHEMA",
+    "S3_SUPPORTED_RMWS",
+    "audit_s3_replay",
+    "build_s3_plan",
+    "derive_s3_candidate_key",
+    "evaluate_s3_cross_rmw_differential",
+    "generate_s3_evolved_case",
+    "get_s3_operator",
+    "is_s3_capsule",
+    "is_s3_profile",
+    "is_s3_replay_report",
+    "materialize_s3_packets",
+    "register",
+    "replay_s3_capsule",
+    "run_s3_cycle",
+    "s3_targets",
+]

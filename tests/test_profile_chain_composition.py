@@ -120,28 +120,31 @@ class EndpointChainProfile(unittest.TestCase):
                 for rng_seed in (3, 11, 29):
                     with self.subTest(cycle=cycle_id, rmw=rmw, rng_seed=rng_seed):
                         row, proposals = self.planned_case(doc, cycle_id, rmw, rng_seed)
-                        self.assert_real_two_layers(row, proposals, surfaces)
-                        if surfaces[0] == "P01":
-                            first = proposals[0]
-                            self.assertGreater(first["input_before"]["reader_delay_sec"], 0)
-                            self.assertEqual(first["parameters"]["boundary_class"], "zero")
-                            self.assertEqual(first["input_after"]["reader_delay_sec"], 0.0)
+                        first = row["surface_id"]
+                        ordered = [first, "W02" if first == "P01" else "P01"]
+                        self.assert_real_two_layers(row, proposals, ordered)
+                        self.assertEqual({op["surface_id"] for op in row["mutation_plan"]["operations"]},
+                                         set(surfaces))
+                        self.assertEqual([proposal["mutator_id"] for proposal in proposals],
+                                         ["M03", "M03"])
 
     def test_named_finite_layer_is_not_counted_as_a_real_content_change(self):
-        # This deliberately reintroduces the old no-op recipe in memory.  The
-        # runner must reject the entire chain before capsule preparation, not
-        # count its changing second layer as permission for a no-op first layer.
+        # Explicitly request the old M01 finite witness. The other layer's
+        # real change cannot give a no-op layer permission to reach runtime.
         doc = profile()
         for specs in (doc["seed_specs"], doc["declared_seed_specs_union"],
                       doc["cycles"][0]["seed_specs"]):
-            specs[0]["boundary_class"] = "finite"
+            for route in specs[0]["mutation_routes"]:
+                if route["surface_id"] == "P01":
+                    route["mutator_id"] = "M01"
         row, proposals = self.planned_case(doc, "late-endpoint-chain", doc["rmws"][0],
                                            rejected=True)
         self.assertEqual(len(row["mutation_plan"]["operations"]), 2)
-        self.assertEqual(row["mutation_plan"]["operations"][0]["applicability_result"]["status"],
-                         "no_op")
-        self.assertEqual(proposals[0]["input_before"], proposals[0]["input_after"])
-        self.assertNotEqual(proposals[1]["input_before"], proposals[1]["input_after"])
+        operations = {op["surface_id"]: op for op in row["mutation_plan"]["operations"]}
+        by_surface = {proposal["surface_id"]: proposal for proposal in proposals}
+        self.assertEqual(operations["P01"]["applicability_result"]["status"], "no_op")
+        self.assertEqual(by_surface["P01"]["input_before"], by_surface["P01"]["input_after"])
+        self.assertNotEqual(by_surface["W02"]["input_before"], by_surface["W02"]["input_after"])
         with self.assertRaises(AssertionError):
             self.assert_real_two_layers(row, proposals, ["P01", "W02"])
 

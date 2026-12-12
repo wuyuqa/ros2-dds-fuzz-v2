@@ -55,7 +55,7 @@ F2_SURFACE_MUTATORS = {'E02': 'M07', 'E03': 'M06'}
 F2_TIMING_FIELDS = frozenset({'runtime_capability', 'anchor_timing_policy',
                               'anchor_lateness_tolerance_sec'})
 
-PROJECTION_FIELDS = frozenset({'projection_roles', 'projection_role_qos'})
+PROJECTION_FIELDS = frozenset({'projection_roles', 'projection_role_qos', 'projection_discovery_layers', 'projection_discovery_tools', 'projection_sut_environment'})
 CONTROL_FIELDS = RECOVERY_FIELDS | PROJECTION_FIELDS | F2_TIMING_FIELDS | {'rmws'}
 PROFILE_CONTROL_FIELDS = (CONTROL_FIELDS - {'rmws'}) | {'role_rmws'}
 # These are declarations/provenance, never a blanket runtime passthrough.
@@ -67,7 +67,7 @@ PROFILE_METADATA_FIELDS = frozenset({
     'declared_seed_specs_union', 'pending_seed_ids', 'pending_surfaces',
     'sampling_kinds', 'sampling_weight', 'chain_length',
     'activation', 'cycle_id', 'runner_slice', 'mutator_whitelist',
-    'search', 'scheduler_policy', 'topology_search',
+    'search', 'scheduler_policy', 'topology_search', 'candidate_policy',
 })
 
 
@@ -110,6 +110,9 @@ def validate_search_profile(profile):
 def validate_profile_fields(profile):
     """Reject misspellings/unsupported runtime knobs, rather than ignore them."""
     validate_search_profile(profile)
+    if 'candidate_policy' in profile:
+        from .sut_support import validate_policy
+        validate_policy(profile['candidate_policy'])
     from r2f.modules.s1.topology_targets import TOPOLOGY_CAPABILITY, TOPOLOGY_TARGET
     if profile.get('runtime_capability') == TOPOLOGY_CAPABILITY or (
             isinstance(profile.get('target_ids'), list) and TOPOLOGY_TARGET in profile['target_ids']):
@@ -259,6 +262,15 @@ def _controls(config, backend):
         if not isinstance(config['rmws'], dict) or not config['rmws']:
             raise ValueError('rmws must be a nonempty role mapping')
         _validate_rmws(config['rmws'])
+    if 'projection_discovery_layers' in present:
+        from r2f.runtime.discovery_profiles import validate_discovery_layers
+        validate_discovery_layers(config['projection_discovery_layers'], config.get('rmw', 'rmw_cyclonedds_cpp'))
+    if 'projection_discovery_tools' in present:
+        from r2f.runtime.discovery_tools import validate_tools_reference
+        validate_tools_reference(config)
+    if 'projection_sut_environment' in present:
+        from r2f.runtime.projection_sut import validate_sut_reference
+        validate_sut_reference(config)
     if present & PROJECTION_FIELDS:
         from r2f.runtime.projection_pair import projection_roles, validate_qos
         roles = projection_roles(config)
@@ -326,12 +338,16 @@ def validate_topology_profile(profile):
         TOPOLOGY_CAPABILITY, TOPOLOGY_TARGET, TOPOLOGY_SURFACE, TOPOLOGY_MUTATOR)
     from r2f.modules.s1 import fuzz_mutators_v2
     allowed = PROFILE_METADATA_FIELDS | {'source_schema', 'operator_whitelist', 'runtime_capability',
-                                         'observation_mode', 'fastdds_peer_instrumentation'}
+                                         'observation_mode', 'fastdds_peer_instrumentation',
+                                         'observe_native_peers', 'native_matching_qos'}
     unknown = set(profile) - allowed
     if unknown:
         raise ValueError('unsupported topology profile field:' + ','.join(sorted(unknown)))
     if profile.get('runtime_capability') != TOPOLOGY_CAPABILITY:
         raise ValueError('topology_runtime_capability_required')
+    if 'candidate_policy' in profile:
+        from .sut_support import validate_policy
+        validate_policy(profile['candidate_policy'])
     required = {'schema_version': 'r2f.s1-fuzz-profile/v1', 'campaign_kind': 'exploratory',
                 'activation': 'F2', 'enabled': False, 'required_catalog_included': False,
                 'target_ids': [TOPOLOGY_TARGET], 'surfaces': [TOPOLOGY_SURFACE],
@@ -356,14 +372,22 @@ def validate_topology_profile(profile):
             rmw not in ('rmw_cyclonedds_cpp', 'rmw_fastrtps_cpp') for rmw in rmws) or \
             len(set(rmws)) != len(rmws):
         raise ValueError('topology_rmws_invalid')
-    if 'observation_mode' in profile or 'fastdds_peer_instrumentation' in profile:
+    if 'native_matching_qos' in profile:
+        from r2f.runtime.matching_qos import reference as matching_reference
+        if rmws != ['rmw_fastrtps_cpp']:
+            raise ValueError('native_matching_qos_requires_single_fastdds_rmw')
+        matching_reference(dict(profile, rmw=rmws[0]))
+    if any(key in profile for key in ('observation_mode', 'fastdds_peer_instrumentation',
+                                      'observe_native_peers')):
         from r2f.instrumentation.fastdds_peer.activation import reference_from_config
         mode = profile.get('observation_mode', 'blackbox')
         if mode == 'instrumentation' and rmws != ['rmw_fastrtps_cpp']:
             raise ValueError('native_peer_profile_requires_single_fastdds_rmw')
         reference_from_config({'rmw': rmws[0], 'observation_mode': mode,
             **({'fastdds_peer_instrumentation': profile['fastdds_peer_instrumentation']}
-               if 'fastdds_peer_instrumentation' in profile else {})})
+               if 'fastdds_peer_instrumentation' in profile else {}),
+            **({'observe_native_peers': profile['observe_native_peers']}
+               if 'observe_native_peers' in profile else {})})
     budget = profile.get('budget')
     if not isinstance(budget, dict) or set(budget) != {'max_inputs', 'max_seconds'} or \
             type(budget['max_inputs']) is not int or not 1 <= budget['max_inputs'] <= 256:

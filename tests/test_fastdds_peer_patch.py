@@ -302,9 +302,11 @@ def test_provider_static_read_only_membership_and_exception_contract(originals):
     writer = source.split("static int32_t writer(", 1)[1].split("static int32_t reader(", 1)[0]
     reader = source.split("static int32_t reader(", 1)[1].split("namespace {", 1)[0]
     for part in (writer, reader):
-        assert part.count("guard(native->getMutex())") == 1
+        assert part.count("guard(native->getMutex())") == 2
         assert "dynamic_cast<rtps::Stateful" in part
+        assert "dynamic_cast<rtps::Stateless" in part
         assert "native->getAttributes().reliabilityKind != rtps::RELIABLE" in part
+        assert "native->getAttributes().reliabilityKind != rtps::BEST_EFFORT" in part
         assert "return UNSUPPORTED;" in part
         assert "return NOT_ENABLED;" in part
         assert "return finish(peers, buffer, capacity, result);" in part
@@ -335,3 +337,16 @@ def test_provider_static_read_only_membership_and_exception_contract(originals):
     assert "matched_local_readers_, matched_datasharing_readers_, matched_remote_readers_" in w
     assert "if (is_alive_)" in r and "it->guid() == writer_guid && it->is_alive()" in r
     assert "guard(mp_mutex)" in w and "guard(mp_mutex)" in r
+    # Stateless native predicates have different entry types and no alive
+    # filter. Verify against the pinned official source, never the reuse pool.
+    sw = originals["src/cpp/rtps/writer/StatelessWriter.cpp"].decode()
+    sw = sw.split("bool StatelessWriter::matched_reader_is_matched(", 1)[1].split("void StatelessWriter::", 1)[0]
+    sr = originals["src/cpp/rtps/reader/StatelessReader.cpp"].decode()
+    sr = sr.split("bool StatelessReader::matched_writer_is_matched(", 1)[1].split("bool StatelessReader::", 1)[0]
+    assert "matched_local_readers_, matched_datasharing_readers_, matched_remote_readers_" in sw
+    assert "reader.remote_guid() == reader_guid" in sw and "guard(mp_mutex)" in sw
+    assert "matched_writers_.begin(), matched_writers_.end()" in sr
+    assert "item.guid == writer_guid" in sr and "guard(mp_mutex)" in sr
+    assert "is_alive" not in sr
+    assert "locator->remote_guid()" in writer and "guid_bytes(writer.guid)" in reader
+    assert "native->matched_readers_pool_" not in writer

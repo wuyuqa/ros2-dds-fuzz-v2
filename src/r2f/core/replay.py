@@ -329,12 +329,13 @@ def _projection_anomaly(facts):
 
 
 TOPOLOGY_SIGNATURE_SCHEMA = "r2f.conformance-signature/topology-v1"
+SIGNATURE_COMPARISON_MODE = "typed_outcome_with_historical_identity_v1"
 _TOPOLOGY_TARGET = "discovery.endpoint_topology.fuzz_v1"
 _TOPOLOGY_FACTS = "r2f.s1-topology-facts/v1"
 _TOPOLOGY_RULE = "s1.topology.program_consistency.v1"
 
 
-def _topology_conformance_signature(metadata, facts, rule):
+def _topology_conformance_signature(metadata, facts, rule, *, comparison_only=False):
     """A normalised outcome, not admission: qualification denials stay closed.
 
     Only the registered topology rule and concrete typed pair proofs are
@@ -347,6 +348,17 @@ def _topology_conformance_signature(metadata, facts, rule):
     try:
         oracle = metadata.get("oracle", {})
         verdict = metadata.get("oracle_verdict")
+        verified_cft_or_crash = bool(
+            {"topology.cft_predicate_mismatch", "topology.worker_signal_crash"}
+            & set((oracle or {}).get("forbidden_residuals") or [])
+        )
+        required_fact_flags = (
+            ("execution_evidence", "environment_healthy", "process_healthy",
+             "source_provenance_qualified", "endpoint_identity_complete")
+            if verified_cft_or_crash else
+            ("execution_evidence", "environment_healthy", "process_healthy",
+             "source_provenance_qualified", "endpoint_identity_complete", "observation_complete")
+        )
         if (metadata.get("target_id") != _TOPOLOGY_TARGET or facts.get("schema") != _TOPOLOGY_FACTS
                 or rule != _TOPOLOGY_RULE or oracle.get("rule_id") != rule
                 or oracle.get("verdict") != verdict or verdict not in {"pass", "fail"}
@@ -357,11 +369,10 @@ def _topology_conformance_signature(metadata, facts, rule):
                 or metadata.get("observer_complete") is False or metadata.get("observer_dropped") is True
                 or facts.get("fixture") is not False or facts.get("control_excluded") is not False
                 or facts.get("tool_error") is not False or facts.get("evidence_error")
-                or facts.get("unknown_reasons_sample_identity") or facts.get("unresolved_historical_obligations")
+                or facts.get("unknown_reasons_sample_identity")
+                or (facts.get("unresolved_historical_obligations") and not verified_cft_or_crash)
                 or facts.get("diagnostic_valid") is not True or oracle.get("diagnostic_only") is not False
-                or any(facts.get(k) is not True for k in (
-                    "execution_evidence", "environment_healthy", "process_healthy",
-                    "source_provenance_qualified", "endpoint_identity_complete", "observation_complete"))):
+                or any(facts.get(k) is not True for k in required_fact_flags)):
             return None
         integer(metadata.get("target_revision"), "topology signature target_revision")
         sha256_digest(metadata.get("effective_input_sha256"), "topology signature input")
@@ -373,14 +384,40 @@ def _topology_conformance_signature(metadata, facts, rule):
         evidence = dict(metadata)
         evidence.setdefault("endpoint_identity", topology_observation_identity(metadata))
         _validate_observation_identity(evidence)
+        historical = metadata.get("final_input", {}).get("topology_program", {}).get(
+            "identity_checks", {}).get("sut_environment")
+        benchmark_comparison = verdict == "fail" and historical is not None
         if verdict == "fail":
-            _validate_topology_admission(evidence)
+            if benchmark_comparison:
+                # Comparing an authenticated historical anomaly does not grant
+                # natural-candidate admission. All raw/health/proof gates still
+                # run, and ordinary signatures retain their admission contract.
+                if (comparison_only is not True or not isinstance(historical, dict)
+                        or set(historical) != {"path", "sha256"}
+                        or metadata.get("candidate_eligible") is not False
+                        or oracle.get("candidate_eligible") is not False
+                        or facts.get("candidate_eligible") is not True
+                        or facts.get("preconditions_reached") is not True
+                        or oracle.get("rule_role") != "primary"):
+                    return None
+                nonempty(historical["path"], "historical benchmark manifest path")
+                sha256_digest(historical["sha256"], "historical benchmark manifest SHA256")
+            else:
+                _validate_topology_admission(evidence)
             # Ineffective mutations/tool observations cannot acquire a fail
             # signature. Full execution and independent review remain upstream.
             if metadata.get("arm") == "mutated":
                 receipt = metadata.get("mutation_receipt", {})
-                if any(receipt.get(k) is not True for k in
-                       ("carrier_admitted", "configured", "applied", "hit", "effect_observed")):
+                verified_cft_or_crash = bool(
+                    {"topology.cft_predicate_mismatch", "topology.worker_signal_crash"}
+                    & set((oracle or {}).get("forbidden_residuals") or [])
+                )
+                req_keys = (
+                    ("carrier_admitted", "configured", "applied", "hit")
+                    if verified_cft_or_crash else
+                    ("carrier_admitted", "configured", "applied", "hit", "effect_observed")
+                )
+                if any(receipt.get(k) is not True for k in req_keys):
                     return None
         with open(metadata["raw_path"], encoding="utf-8") as stream:
             events = [json.loads(line) for line in stream if line.strip()]
@@ -445,9 +482,54 @@ def _topology_conformance_signature(metadata, facts, rule):
         claimed = oracle.get("forbidden_residuals")
         if not isinstance(claimed, list) or any(not isinstance(v, str) for v in claimed):
             return None
-        if set(claimed) - {"topology.pair_graph_mismatch", "topology.closed_delivery_gap"}:
+        if set(claimed) - {"topology.pair_graph_mismatch", "topology.closed_delivery_gap",
+                           "topology.identity_mismatch", "topology.cft_predicate_mismatch",
+                           "topology.topic_lookup_mismatch", "topology.worker_signal_crash"}:
             return None
+        from .candidate import _topology_participant_identity
+        identity = _topology_participant_identity(metadata, events)
+        if benchmark_comparison and (
+                identity is None or identity.get("status") != "conflict"
+                or identity.get("unknown_reasons") != []
+                or set(claimed) != {"topology.identity_mismatch"}):
+            return None
+        if identity is not None and identity.get("status") == "conflict":
+            residuals.add("topology.identity_mismatch")
+            benchmark_witnesses = {}
+            for conflict in identity["conflicts"]:
+                subjects = sorted([conflict[side]["subject"] for side in ("first", "second")], key=canonical_hash)
+                if benchmark_comparison:
+                    # #1097's stable witness is each worker's first participant
+                    # after fork. DDS threads may consume RNG state differently
+                    # afterwards, changing supporting collisions, not this proof.
+                    if (identity["contract"]["initialization"] != "fork_before_participant"
+                            or {subject.get("branch") for subject in subjects} != {"parent", "child"}
+                            or any(subject.get("scope") != "initialization"
+                                   or subject.get("generation") != 1 or subject.get("slot") != 0
+                                   or subject.get("kind") != "participant" for subject in subjects)
+                            or subjects[0].get("owner_endpoints") != subjects[1].get("owner_endpoints")):
+                        continue
+                    owner = canonical_hash(subjects[0]["owner_endpoints"])
+                    benchmark_witnesses.setdefault(owner, set()).add(conflict["kind"])
+                anomaly = {"residual": "topology.identity_mismatch", "kind": conflict["kind"],
+                           "subjects": subjects, "initialization": identity["contract"]["initialization"]}
+                if anomaly not in anomalies:
+                    anomalies.append(anomaly)
+            if benchmark_comparison:
+                owners = {}
+                for token in tokens.values():
+                    owners.setdefault((token["pid"], token["process_start_ticks"]), []).append(
+                        {key: token[key] for key in ("logical_id", "generation")})
+                expected = {canonical_hash(sorted(group, key=lambda e: (e["logical_id"], e["generation"])))
+                            for group in owners.values()}
+                if (not expected or set(benchmark_witnesses) != expected
+                        or any(kinds != {"guid_collision", "iid_collision"}
+                               for kinds in benchmark_witnesses.values())):
+                    return None
         for pair in facts["pairs"]:
+            if "topology.worker_signal_crash" in claimed and (
+                    pair.get("writer_generation") is None or pair.get("reader_generation") is None):
+                continue
             subjects = {role: {"logical_id": pair[role], "generation": pair[role + "_generation"]}
                         for role in ("writer", "reader")}
             if any(not isinstance(declarations[pair[role]].get(k), str)
@@ -636,6 +718,59 @@ def _topology_conformance_signature(metadata, facts, rule):
             anomalies.append(dict(subjects, residual=residual, obligation=obligation,
                                   expected=expected, missing=sorted(missing), received=sorted(received),
                                   sentinel_sequence=sentinel, reliable_history_contract=True, filter_free=True))
+        crash_signature = None
+        if "topology.worker_signal_crash" in claimed:
+            crash = facts.get("sut_signal_crash")
+            if not isinstance(crash, dict):
+                return None
+            rc = crash.get("returncode")
+            exit_ref = crash.get("exit_ref")
+            if (not isinstance(rc, int) or isinstance(rc, bool) or not (rc < 0 or rc >= 128)
+                    or not isinstance(exit_ref, dict)):
+                return None
+            exit_ev = event(exit_ref)
+            if exit_ev.get("returncode") != rc or exit_ev.get("logical_id") != crash.get("logical_id"):
+                return None
+            sig = -rc if rc < 0 else rc - 128
+            crash_signature = {
+                "residual": "topology.worker_signal_crash",
+                "logical_id": crash.get("logical_id"),
+                "generation": crash.get("generation"),
+                "signal": sig,
+                "returncode": rc,
+                "action_id": crash.get("action_id"),
+            }
+            residuals.add("topology.worker_signal_crash")
+            anomalies.append(crash_signature)
+        cft_signature = None
+        if (facts.get("content_filter_observations") or {}).get("declared") is True and crash_signature is None:
+            from r2f.campaign.topology_cft_observation import (
+                predicate_contract, replay_cft_observations,
+            )
+            cft_contract = predicate_contract()
+            if canonical_hash(oracle.get('cft_rule_contract')) != canonical_hash(cft_contract):
+                return None
+            cft_signature = replay_cft_observations(metadata["final_input"]["topology_program"],
+                events, facts["content_filter_observations"],
+                peer_reference=facts.get("fastdds_peer_instrumentation"),
+                ref=lambda ev: dict(path=metadata["raw_path"], sha256=metadata["raw_sha256"],
+                                    event_index=ev["event_index"]))
+            for item in cft_signature:
+                if item.get("violation") == "topology.cft_predicate_mismatch":
+                    residuals.add(item["violation"])
+                    anomalies.append(dict(item, residual=item["violation"]))
+        lookup_signature = None
+        from .candidate import _topology_topic_lookup
+        verified = _topology_topic_lookup(metadata, events)
+        if verified is not None:
+            from r2f.campaign.topology_lookup_observation import semantic_checks
+            if verified.get("unknown_reasons"):
+                return None
+            lookup_signature = semantic_checks(verified)
+            for item in lookup_signature:
+                if item.get("violation") == "topology.topic_lookup_mismatch":
+                    residuals.add(item["violation"])
+                    anomalies.append(dict(item, residual=item["violation"]))
         if verdict == "fail" and (not anomalies or residuals != set(claimed)):
             return None
         if verdict == "pass" and (anomalies or claimed):
@@ -643,19 +778,29 @@ def _topology_conformance_signature(metadata, facts, rule):
         return {"schema": TOPOLOGY_SIGNATURE_SCHEMA, "endpoint_identity_schema": TOPOLOGY_IDENTITY_SCHEMA,
                 "rule_id": rule, "target_id": _TOPOLOGY_TARGET, "target_revision": metadata["target_revision"],
                 "effective_input_sha256": metadata["effective_input_sha256"], "oracle_verdict": verdict,
-                "typed_anomaly_signature": sorted(anomalies, key=canonical_hash)}
+                "typed_anomaly_signature": sorted(anomalies, key=canonical_hash),
+                **({"identity_witness_scope": "per_worker_first_parent_child_participant_guid_and_iid"}
+                   if benchmark_comparison else {}),
+                **({"cft_sample_signature": cft_signature,
+                    "cft_rule_contract_sha256": canonical_hash(oracle["cft_rule_contract"])}
+                   if cft_signature is not None else {}),
+                **({"topic_lookup_signature": lookup_signature,
+                    "lookup_rule_contract_sha256": canonical_hash(oracle["lookup_rule_contract"])}
+                   if lookup_signature is not None else {})}
     except (ValueError, KeyError, TypeError, OSError, IndexError, AttributeError):
         return None
 
 
-def conformance_signature(metadata):
+def conformance_signature(metadata, *, comparison_only=False):
     """Return a typed, stable normal-conformance outcome signature, or None.
 
     For a failed oracle the adapter should supply typed_anomaly_signature (dict
     or list), or one of the documented typed failure summaries below. Raw event
     times, domain numbers and endpoint instance ids are never a signature.
     Merely observing the same verdict=fail without typed failure facts is
-    insufficient to establish consistency.
+    insufficient to establish consistency. comparison_only permits a raw-bound
+    historical identity benchmark to be compared while remaining inadmissible
+    as a natural candidate; it grants no execution qualification.
     """
     verdict = metadata.get("oracle_verdict")
     if verdict not in {"pass", "fail"}:
@@ -669,7 +814,7 @@ def conformance_signature(metadata):
         return None
     # Exact topology routing precedes the legacy caller-supplied signature path.
     if metadata.get("target_id") == _TOPOLOGY_TARGET or facts.get("schema") == _TOPOLOGY_FACTS:
-        return _topology_conformance_signature(metadata, facts, rule)
+        return _topology_conformance_signature(metadata, facts, rule, comparison_only=comparison_only)
     explicit = metadata.get("typed_anomaly_signature", facts.get("anomaly_signature"))
     if explicit is not None:
         if not isinstance(explicit, (dict, list)) or not explicit:
@@ -728,6 +873,8 @@ def validate_replay_attempt(attempt):
     if not isinstance(attempt, dict):
         raise ValueError("replay attempt must be a dict")
     status = ReplayStatus(attempt.get("status"))
+    if attempt.get("signature_comparison_mode") not in (None, SIGNATURE_COMPARISON_MODE):
+        raise ValueError("unsupported signature comparison mode")
     if status == ReplayStatus.NOT_RUN:
         raise ValueError("not_run is not a replay attempt")
     nonempty(attempt.get("attempt_id"), "attempt_id")
@@ -1009,8 +1156,8 @@ def rerun_conformance(capsule, runner, *, domain, plan_aware=False, comparison_v
                 failure_reason="comparison view invalid: " + str(exc),
                 execution_metadata=metadata, comparison_basis="original_execution_signature",
                 comparison_matches_original=False)
-    original_signature = conformance_signature(before_view)
-    replay_signature = conformance_signature(after_view)
+    original_signature = conformance_signature(before_view, comparison_only=True)
+    replay_signature = conformance_signature(after_view, comparison_only=True)
     consistent = (original_signature is not None and replay_signature is not None
                   and canonical_hash(original_signature) == canonical_hash(replay_signature))
     original_identity = {key: original.get(key) for key in (
@@ -1018,5 +1165,6 @@ def rerun_conformance(capsule, runner, *, domain, plan_aware=False, comparison_v
     return capsule.record_attempt("pass" if consistent else "inconclusive", domain=domain,
                                   failure_reason="" if consistent else "original oracle/typed anomaly signature did not match",
                                   execution_metadata=metadata, comparison_basis="original_execution_signature",
+                                  signature_comparison_mode=SIGNATURE_COMPARISON_MODE,
                                   comparison_matches_original=consistent, original_signature=original_signature,
                                   replay_signature=replay_signature, original_execution_identity=original_identity)

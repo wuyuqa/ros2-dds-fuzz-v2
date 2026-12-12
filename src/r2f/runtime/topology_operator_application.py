@@ -17,8 +17,9 @@ What this proves and what it does not:
   reported the mutated QoS value, and the offered/requested DDS relation over
   exactly those changed match-policy fields.  A compatible or incompatible
   contract is a *statement about the declared policies*, not an observed
-  match.  An incompatible pair therefore stays ``unknown_expected_no_match``:
-  application is observed, the effect is unknown, and nothing is a pass.
+  match. Direct, raw-bound bidirectional snapshots can independently prove
+  the addressed pair's response. Snapshot absence is never persistent nonmatch,
+  a causal change, or an oracle verdict; without that proof the effect is unknown.
 * ``timing.shift`` / ``lease.value`` — the bounded target value actually
   reached the endpoint, checked against the declared slot domain and the raw
   reflection.  Lease expiry/refresh *lifecycle* is never claimed; that needs a
@@ -35,7 +36,7 @@ import math
 
 from r2f.core.evidence import canonical_hash
 from .topology_worker import (
-    OFFLINE_BACKEND, ROS_BACKEND, TopologyUnsupported, endpoint_expressibility,
+    OFFLINE_BACKEND, ROS_BACKEND, TopologyUnsupported, endpoint_expressibility, observed_endpoint_expressibility,
     worker_role_for, worker_role_kind,
 )
 
@@ -141,9 +142,9 @@ def expected_qos(spec, program_field, created):
     if public is None:
         return None, False, "qos_field_not_publicly_expressible:" + str(program_field)
     try:
-        prepared = endpoint_expressibility(spec, {"rmw": created.get("rmw_identifier")})
-    except TopologyUnsupported as exc:
-        return None, False, "endpoint_not_expressible:" + exc.code
+        prepared = observed_endpoint_expressibility(spec, created)
+    except (TopologyUnsupported, ValueError, TypeError, KeyError) as exc:
+        return None, False, "endpoint_not_expressible:" + str(getattr(exc, "code", exc))
     values = prepared.get("public_qos") or {}
     if public not in values:
         return None, False, "public_qos_field_not_reflected:" + public
@@ -180,7 +181,7 @@ def relation_contract(writer_values, reader_values, fields, *, offline):
 
 
 def match_reading(events, writer_id, reader_id, *, offline):
-    """Aggregate-count diagnostics only; never an observed directed edge."""
+    """Direct raw pair proof when complete; aggregate-only rows stay diagnostic."""
     rows = [e for e in events if e.get("event") == "match_snapshot"
             and e.get("logical_id") in {writer_id, reader_id}]
     if not rows:
@@ -194,6 +195,11 @@ def match_reading(events, writer_id, reader_id, *, offline):
     if offline:
         return {"status": "fixture_simulated_not_dds_contract", **counts,
                 "source": "offline_fake_backend"}
+    if any("peer_proof_source" in row or "peer_gids_complete" in row for row in rows):
+        from .topology_relation_effect import read_relation_pair_effect
+        effect = read_relation_pair_effect(events, writer_id, reader_id)
+        if effect["pair_response_observed"] or effect["snapshots"]:
+            return {**effect, **counts}
     if counts["writer_count"] == 0 and counts["reader_count"] == 0:
         # D009: a finite window without match is not by itself a violation.
         return {"status": "unmatched_in_finite_window", **counts,
@@ -222,7 +228,7 @@ def _record(layer_index, operator, slot_key):
             "candidate_eligible": False}
 
 
-def _public_configuration_intervention(record, receipt, program):
+def _public_configuration_intervention(record, receipt, program, events):
     """Compare actual API inputs, never program spelling alone or raw echoes.
 
     Use the same mapper as endpoint creation (not the fixture's rounded-ns
@@ -245,9 +251,12 @@ def _public_configuration_intervention(record, receipt, program):
             record["reasons"].append("layer_endpoint_overridden_or_missing:" + eid)
             continue
         try:
-            mapped = [endpoint_expressibility(s, {}) for s in specs]
-        except TopologyUnsupported as exc:
-            record["reasons"].append("public_configuration_not_expressible:" + eid + ":" + exc.code)
+            created = next((e for e in reversed(events) if e.get("event") == "endpoint_created"
+                            and e.get("logical_id") == eid), None)
+            mapped = [(observed_endpoint_expressibility(s, created) if created is not None
+                       else endpoint_expressibility(s, {})) for s in specs]
+        except (TopologyUnsupported, ValueError, TypeError, KeyError) as exc:
+            record["reasons"].append("public_configuration_not_expressible:" + eid + ":" + str(getattr(exc, "code", exc)))
             continue
         if field == "filter":
             # A missing/blank filter both create without content_filter_options.
@@ -358,7 +367,7 @@ def _bound_creations(record, endpoint_id, spec, events, program, *, fixture):
             try:
                 if fixture:
                     raise ValueError("fixture_cannot_claim_public_actual_qos")
-                public = endpoint_expressibility(spec, {"rmw": token.get("rmw_identifier")})["public_qos"]
+                public = observed_endpoint_expressibility(spec, token)["public_qos"]
                 comparison = validate_created_qos(token, public)
                 if comparison["default_resolutions"]:
                     record.setdefault("qos_default_resolutions", []).append({
@@ -495,10 +504,22 @@ def audit_relation_pair(layer_index, receipt, events, program, *, fixture):
     record["dds_contract"] = contract
     record["observed_effect"] = match_reading(events, writer_id, reader_id, offline=fixture)
     record["effect_scope"] = "endpoint_public_configuration_plus_declared_pair_relation"
+    observed = record["observed_effect"]
+    record["relation_effect_proven"] = observed.get("pair_response_observed") is True
+    record["raw_refs"].extend(observed.get("raw_refs", []))
+    if record["relation_effect_proven"]:
+        record["effect_scope"] = "addressed_pair_response_at_raw_bound_snapshots_not_causal_change"
+        record["effect_observation"] = {
+            "matched": "observed_pair_match_at_snapshots",
+            "unmatched": "observed_pair_nonmatch_at_snapshots",
+            "observed_state_changes": "observed_pair_state_changes_at_snapshots",
+        }[observed["status"]]
     if contract["status"] == "unknown":
         record["effect_observation"] = "unknown"
         record["reasons"].append("relation_pair_contract_unknown_for_mutated_fields")
         return record
+    if record["relation_effect_proven"]:
+        return record  # Observation does not decide compatibility or an oracle verdict.
     if contract["status"] == "incompatible":
         # Incompatible is a legal DDS pair.  Application is observed; the
         # expected effect is no match. Aggregate counts cannot establish the
@@ -638,11 +659,44 @@ def _audit_filter_operator(layer_index, receipt, events, program, *, fixture):
                   dynamic_update_covered=False, lease_covered=False,
                   effect_observed=False,
                   effect_observation="unknown_filter_sample_effect_not_measured")
-    _public_configuration_intervention(record, receipt, program)
     before = {e.get("logical_id"): e for e in receipt["input_before"].get("endpoints", [])}
     after = {e.get("logical_id"): e for e in receipt["input_after"].get("endpoints", [])}
     changed = [eid for eid, spec in after.items() if eid in before
                and spec.get("filter") != before[eid].get("filter")]
+    if not changed:
+        before_ids = {a.get("action_id") for a in receipt["input_before"].get("actions", [])}
+        added_updates = [
+            a for a in receipt["input_after"].get("actions", [])
+            if a.get("op") == "update_filter" and a.get("action_id") not in before_ids
+        ]
+        if added_updates:
+            proof_rows = []
+            for upd in added_updates:
+                eid, gen = upd.get("endpoint_id"), upd.get("generation")
+                api_calls = [
+                    e for e in events
+                    if e.get("event") == "content_filter_api_call"
+                    and e.get("command") == "update_filter"
+                    and e.get("logical_id") == eid and e.get("generation") == gen
+                    and e.get("api_stage") == "set_begin"
+                ]
+                if not api_calls:
+                    record["reasons"].append("dynamic_filter_api_call_missing:" + str(eid))
+                    continue
+                record["raw_refs"].extend(e["event_index"] for e in api_calls)
+                proof_rows.append({"logical_id": eid, "generation": gen,
+                                   "action_id": upd.get("action_id"),
+                                   "dynamic_update_submitted": True,
+                                   "verified": True})
+            record["dynamic_update_covered"] = bool(proof_rows) and not record["reasons"]
+            record["filter_scope"] = "dynamic_update"
+            record["filter_generations"] = proof_rows
+            record["configuration_application_observed"] = bool(proof_rows) and not record["reasons"]
+            record["configuration_intervention_proven"] = bool(proof_rows) and not record["reasons"]
+            record["status"] = ("fixture_application_observed" if fixture else "artifact_application_observed") \
+                if record["configuration_application_observed"] else "unknown"
+            return record
+    _public_configuration_intervention(record, receipt, program, events)
     if not changed:
         record["reasons"].append("filter_input_delta_missing")
     final_specs = {e.get("logical_id"): e for e in program.get("endpoints", [])}
@@ -828,7 +882,7 @@ def audit_operator_application(plan_receipts, events, program, *, fixture):
                 record["effect_scope"] = "endpoint_public_configuration_only_not_timed_lifecycle"
             records[index] = record
         if intervention and operator != "filter.expr":
-            _public_configuration_intervention(records[index], receipt, program)
+            _public_configuration_intervention(records[index], receipt, program, events)
         if (not records[index]["reasons"] and records[index]["status"] == "unknown"
                 and operator not in FILTER_OPERATORS):
             records[index]["configuration_application_observed"] = True

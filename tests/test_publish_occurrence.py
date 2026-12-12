@@ -542,3 +542,56 @@ def test_writer_role_aliases_use_same_worker_protocol_as_reader_aliases(writer_r
     assert witness['send_ref'] == 6
     assert witness['publication_sequence_number'] == 41
     assert witness['control_identity']['logical_id'] == 'r1'
+
+
+def test_one_publish_proof_has_bounded_raw_scan_cost_without_identity_transitions():
+    """Authenticate a fixed source despite many unrelated observation rows."""
+    rows, _ = fixture()
+    for _ in range(5000):
+        rows.append(dict(event='observation_tick', event_index=len(rows)))
+    lookups = 0
+
+    class CountedRow(dict):
+        def get(self, *args):
+            nonlocal lookups
+            lookups += 1
+            return super().get(*args)
+
+    rows = [CountedRow(row) for row in rows]
+    original = [dict(row) for row in rows]
+    producer, reason = producer_occurrence_witness(rows[6], rows)
+    assert reason is None
+    assert producer['source_timestamp'] == 7001
+    assert producer['send_sequence'] == 0
+    assert producer['writer_gid'] == WRITER
+    assert lookups <= 20 * len(rows), 'one proof repeatedly rescanned the full capture'
+    assert rows == original
+
+
+@pytest.mark.parametrize('tamper', [
+    'future_gid_alias', 'retirement_with_earlier_clock', 'duplicate_timestamp',
+    'later_send_binding', 'unacknowledged_transition',
+])
+def test_publish_proof_rechecks_changed_capture_after_prior_success(tamper):
+    rows, _ = fixture()
+    assert producer_occurrence_witness(rows[6], rows)[0] is not None
+    if tamper == 'future_gid_alias':
+        alias = deepcopy(rows[0])
+        alias.update(logical_id='different_writer', event_index=len(rows))
+        rows.append(alias)
+    elif tamper == 'retirement_with_earlier_clock':
+        retired = deepcopy(rows[0])
+        retired.update(event='topology_worker_exit', event_index=len(rows),
+                       monotonic_ns=rows[6]['monotonic_ns'] - 1)
+        rows.append(retired)
+    elif tamper == 'duplicate_timestamp':
+        rows[12]['publish_occurrence_receipt']['source_timestamp'] = 7001
+    elif tamper == 'later_send_binding':
+        rows[12]['pgid'] += 1
+    else:
+        transition = deepcopy(rows[0])
+        transition.update(event='endpoint_identity_transition', command_id=999)
+        rows.insert(3, transition)
+        reindex(rows)
+    send = next(row for row in rows if row['event'] == 'send')
+    assert producer_occurrence_witness(send, rows)[0] is None

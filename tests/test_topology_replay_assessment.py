@@ -97,6 +97,7 @@ def test_two_sides_use_core_comparison_hook_and_keep_history(pending, monkeypatc
                                     plan_aware=True, comparison_view=comparison)
     assert result['status'] == 'pass', result
     assert result['comparison_matches_original'] is True
+    assert result['signature_comparison_mode'] == 'typed_outcome_with_historical_identity_v1'
     assert observed == [True, False]
     assert capsule.execution == original
     assert capsule.execution_history == [fresh]
@@ -277,7 +278,7 @@ def test_campaign_replay_and_readonly_auditor_consume_both_views(pending, monkey
         replay_attempts=deepcopy(capsule.replay_attempts), non_replayable=None)
     monkeypatch.setattr(replay.ReplayCapsule, 'from_dict', lambda doc: capsule)
     monkeypatch.setattr(replay, '_check_source', lambda *a: None)
-    monkeypatch.setattr(replay, '_replay_config', lambda *a: deepcopy(config))
+    monkeypatch.setattr(replay, '_replay_config', lambda *a, **kw: deepcopy(config))
     monkeypatch.setattr(replay, '_bind_execution_input', lambda row, *a: row)
     monkeypatch.setattr(runner, '_runtime_execution_config', lambda config, **kw: deepcopy(config))
     runtime = Mock(return_value=deepcopy(result))

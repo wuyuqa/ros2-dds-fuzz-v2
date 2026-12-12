@@ -1,0 +1,10 @@
+module r2f_s5_msgs {
+  module msg {
+    struct KeyedWString {
+      @key uint32 id;
+      @key string<64> key_tag;
+      wstring wtext;
+      sequence<octet> payload;
+    };
+  };
+};

@@ -1,0 +1,20 @@
+{
+  "schema_version": "r2f.s1-discovery-fuzz-profile/v1",
+  "profile_id": "s1-discovery-wire-long-v1",
+  "description": "Complete blackbox S1_DISCOVERY_MATCHING_GRAPH long-fuzz profile covering all 16 DDS_three S1.B1/S1.B3/S1.B4 capabilities (SPDP/SEDP ParameterList boundaries, GUID uniqueness, lease expiry, PDP<->EDP ordering races, wire/API CFT, ROS 2 discovery graph projection reconciliation, and cross-RMW discovery), seamlessly transitioning from Depth-1 BFS into Depth-2+ discovery sequence evolution.",
+  "rmws": [
+    "rmw_fastrtps_cpp",
+    "rmw_cyclonedds_cpp"
+  ],
+  "continuous_evolution": true,
+  "artifact_diet": true,
+  "checkpoint_every": 5,
+  "budget": {
+    "max_inputs": 220,
+    "max_seconds": 600
+  },
+  "runtime": {
+    "ros_setup": "/opt/ros/jazzy/setup.bash",
+    "malloc_perturb": "42"
+  }
+}

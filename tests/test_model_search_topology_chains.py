@@ -272,7 +272,7 @@ def test_old_single_golden_and_no_checkpoint_schema_migration():
     assert dsc(doc)['descriptor_sha256'] == '9689aec389dd801ba8eaff00a7b4fdc3b9a22ef7604eb9af1c790e24e6cd894b'
     ledger = next(iter(state['scheduler'].frontier.nodes.values()))['sampling_applicability']
     assert canonical_hash(ledger) == 'a20db8636a3ea853e85f8a5465fca44e4961270b3b0d8afffb36616fe91064a0'
-    assert canonical_hash(state['scheduler'].frontier.to_dict()) == 'de1021858c6e60f93ad8200be593dc147d80d998d539ab2a064917b4963646ff'
+    assert canonical_hash(state['scheduler'].frontier.to_dict()) == '70c02d1fc474e48119537cbedfb968e9505d71784b9a6d6c588bb2138c4f16f1'
     data = fresh(multiface(2))['scheduler'].frontier.to_dict()
     data['schema'] = 'r2f.input-search-frontier/topology-v1'
     with pytest.raises(ValueError): InputSearchFrontier.from_dict(data)

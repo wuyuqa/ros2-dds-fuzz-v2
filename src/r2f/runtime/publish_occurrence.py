@@ -14,6 +14,7 @@ Receiver provenance follows rcl_take_bridge: rcl_take_receipt and the full
 message_info_receipt.publisher_gid copied by the same successful public take.
 pair adds explicit control/control_generation/control_gid to the usual keys.
 """
+from copy import deepcopy
 import hashlib
 import re
 
@@ -58,40 +59,79 @@ def _stamp(value):
 
 
 def _body(row):
-    data = row.get('string_data')
+    message_type = row.get('message_type')
+    if message_type == 'std_msgs/msg/String':
+        data = row.get('string_data')
+    elif message_type == 'std_msgs/msg/UInt8MultiArray':
+        # RosMessageCodec captures the complete UTF-8 data sequence, with an
+        # empty canonical layout. It is not String.data or a body sequence ID.
+        _need(row.get('payload_encoding') == 'utf8_json_uint8_sequence'
+              and row.get('string_data') is None, 'array_payload_encoding_invalid')
+        data = row.get('payload_text')
+    else:
+        raise _Unknown('publish_occurrence_message_type_unsupported')
     digest = row.get('payload_sha256')
     _need(isinstance(data, str) and isinstance(digest, str)
           and hashlib.sha256(data.encode()).hexdigest() == digest,
-          'complete_string_data_hash_invalid')
+          ('complete_string_data_hash_invalid' if message_type == 'std_msgs/msg/String'
+           else 'complete_array_data_hash_invalid'))
     return data, digest
 
 
-def _identity(row, eid, generation, gid, events):
+def _identity_rows(events):
+    # This is scoped to one public proof call, never retained across captures or
+    # calls. Keep full-capture aliases and retirements, including future rows.
+    rows = dict(created=[], transitions=[], retired=[])
+    for event in events:
+        kind = event.get('event')
+        if kind == 'endpoint_created':
+            rows['created'].append(event)
+        elif kind == 'endpoint_identity_transition':
+            rows['transitions'].append(event)
+        elif kind in _RETIRED:
+            rows['retired'].append(event)
+    return rows
+
+
+def _identity(row, eid, generation, gid, events, *, identity_rows=None):
     _need(_gid(gid) and type(generation) is int and generation > 0,
           'endpoint_identity_invalid')
-    created = [e for e in events if e.get('event') == 'endpoint_created'
+    creations = events if identity_rows is None else identity_rows['created']
+    created = [e for e in creations if e.get('event') == 'endpoint_created'
                and e.get('logical_id') == eid and e.get('generation') == generation]
     _need(len(created) == 1, 'endpoint_creation_missing_or_ambiguous')
     origin = created[0]
     _need(not any(e.get('event') == 'endpoint_created' and e is not origin
                   and e.get('endpoint_gid') == gid
                   and e.get('run_id') == origin.get('run_id')
-                  and e.get('domain_id') == origin.get('domain_id') for e in events),
+                  and e.get('domain_id') == origin.get('domain_id') for e in creations),
           'endpoint_gid_creation_alias')
     _need(all(origin.get(k) is not None and row.get(k) == origin[k] for k in _BINDING),
           'worker_run_domain_clock_identity_mismatch')
     _need(type(row.get('monotonic_ns')) is int and bool(row.get('monotonic_clock_identity')),
           'worker_clock_missing')
-    current = endpoint_identity_at(events, origin, before_index=row['event_index'] + 1)
+    if identity_rows is not None and not any(
+            e.get('logical_id') == eid and e.get('generation') == generation
+            for e in identity_rows['transitions']):
+        # With no transition anywhere in this generation, the creation is its
+        # only incarnation. The binding above includes every LINEAGE field;
+        # the strict index/time check below still excludes pre-creation rows.
+        current = {**deepcopy(origin), 'incarnation_ordinal': 0,
+                   'identity_transition_ref': None,
+                   'identity_valid_after_ref': origin['event_index'],
+                   'identity_valid_after_ns': origin.get('monotonic_ns')}
+    else:
+        current = endpoint_identity_at(events, origin, before_index=row['event_index'] + 1)
     _need(current.get('endpoint_gid') == gid
           and row['event_index'] > current['identity_valid_after_ref']
           and row['monotonic_ns'] >= current['identity_valid_after_ns'],
           'endpoint_incarnation_not_current')
+    retirements = events if identity_rows is None else identity_rows['retired']
     _need(not any(e.get('event') in _RETIRED and e.get('logical_id') == eid
                   and e.get('generation') == generation
                   and (e['event_index'] < row['event_index'] or
                        (type(e.get('monotonic_ns')) is int
-                        and e['monotonic_ns'] < row['monotonic_ns'])) for e in events),
+                        and e['monotonic_ns'] < row['monotonic_ns'])) for e in retirements),
           'endpoint_generation_retired')
     return current
 
@@ -131,7 +171,8 @@ def _direct(row, gid):
           and take.get('pointer_scope') == 'borrowed_fresh_inside_current_subscription_handle'
           and take.get('rmw_identifier') == RMW
           and type(take.get('return_code')) is int and take['return_code'] == 0
-          and take.get('message_type') == 'std_msgs/msg/String' and take.get('raw') is False
+          and row.get('message_type') in ('std_msgs/msg/String', 'std_msgs/msg/UInt8MultiArray')
+          and take.get('message_type') == row['message_type'] and take.get('raw') is False
           and isinstance(take.get('bridge_id'), str) and bool(take['bridge_id'])
           and _positive(take.get('take_index'))
           and isinstance(take.get('rcl_subscription_pointer'), str)
@@ -175,7 +216,7 @@ def _receiver(row, eid, generation, gid, events):
     return identity
 
 
-def _source(send, writer, events):
+def _source(send, writer, events, *, identity_rows=None):
     receipt = send.get('publish_occurrence_receipt') or {}
     _need(receipt.get('schema') == SCHEMA and receipt.get('status') == 'observed'
           and receipt.get('reason') is None, 'publish_occurrence_receipt_unavailable')
@@ -222,7 +263,8 @@ def _source(send, writer, events):
         if kind in ('publish_call_begin', 'publish_call_end'):
             _need(row.get('observed_writer_gid') == writer['endpoint_gid']
                   and row.get('identity_api') == IDENTITY_API, 'publish_raw_writer_identity_unavailable')
-        _identity(row, writer['logical_id'], writer['generation'], writer['endpoint_gid'], events)
+        _identity(row, writer['logical_id'], writer['generation'], writer['endpoint_gid'], events,
+                  identity_rows=identity_rows)
         chain.append(row)
     begin, trace, end, final = chain
     _need(final is send and all(a['event_index'] < b['event_index']
@@ -256,11 +298,13 @@ def producer_occurrence_witness(send, events):
               and 0 <= send['event_index'] < len(events)
               and events[send['event_index']] is send, 'send_not_in_raw_capture')
         gid = send.get('writer_gid')
-        writer = _identity(send, send.get('logical_id'), send.get('generation'), gid, events)
+        identity_rows = _identity_rows(events)
+        writer = _identity(send, send.get('logical_id'), send.get('generation'), gid, events,
+                           identity_rows=identity_rows)
         from .topology_worker import worker_role_kind
         _need(worker_role_kind(writer.get('role')) == 'writer', 'source_not_writer')
         receipt_stamp = (send.get('publish_occurrence_receipt') or {}).get('source_timestamp')
-        return _producer(send, events, writer, gid, receipt_stamp), None
+        return _producer(send, events, writer, gid, receipt_stamp, identity_rows=identity_rows), None
     except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
         return None, str(exc) if isinstance(exc, ValueError) else 'malformed_occurrence_raw_contract'
 
@@ -270,21 +314,22 @@ def _canonical(events):
           and e['event_index'] == i for i, e in enumerate(events)), 'raw_event_indices_not_canonical')
 
 
-def _producer(send, events, writer, gid, receipt_stamp):
+def _producer(send, events, writer, gid, receipt_stamp, *, identity_rows=None):
     sends = [e for e in events if e.get('event') == 'send'
              and e.get('logical_id') == writer['logical_id']
              and e.get('generation') == writer['generation']
              and e.get('publish_returned') is True]
     timestamps = {}
     for sent in sends:
-        _identity(sent, writer['logical_id'], writer['generation'], gid, events)
+        _identity(sent, writer['logical_id'], writer['generation'], gid, events,
+                  identity_rows=identity_rows)
         _need(sent.get('writer_gid') == gid, 'send_writer_gid_mismatch')
         value = (sent.get('publish_occurrence_receipt') or {}).get('source_timestamp')
         _need(_stamp(value), 'writer_success_send_timestamp_unavailable')
         _need(value not in timestamps, 'writer_source_timestamp_not_unique')
         timestamps[value] = sent
     _need(timestamps.get(receipt_stamp) is send, 'source_timestamp_has_no_successful_send')
-    receipt, begin, trace, end = _source(send, writer, events)
+    receipt, begin, trace, end = _source(send, writer, events, identity_rows=identity_rows)
     _body(send)
     return dict(send_ref=send['event_index'], payload_sha256=send['payload_sha256'],
         writer=writer['logical_id'], writer_generation=writer['generation'], writer_gid=gid,
@@ -299,7 +344,7 @@ def publish_occurrence_witness(pair, receive, events):
     """Return (raw occurrence witness, None), or (None, specific unknown reason).
 
     r0 is joined to an explicitly named control reader on authenticated writer
-    GID + exact source timestamp + complete String.data hash; pubseq must agree.
+    GID + exact source timestamp + complete typed data hash; pubseq must agree.
     This is independently scoped occurrence evidence, never filtering proof.
     No receipt failure falls back to the ambiguous payload-only consumer.
     """

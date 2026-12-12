@@ -18,7 +18,7 @@ from r2f.modules.s1.topology_input import (
     TOPOLOGY_TARGET, TOPOLOGY_CAPABILITY, TOPOLOGY_MUTATION_KIND, TOPOLOGY_CARRIER,
     validate_topology_plan, topology_input_layer_receipts,
 )
-from .topology_worker import OFFLINE_BACKEND, ROS_BACKEND, OfflineTopologyBackend, RosTopologyBackend
+from .topology_worker import OFFLINE_BACKEND, ROS_BACKEND, OfflineTopologyBackend, RosTopologyBackend, TopologyUnsupported
 from .topology_operator_application import (
     audit_operator_application, is_deadline_configuration_delay,
 )
@@ -42,6 +42,91 @@ NETEM_NAMED_OPERATORS = ("env.delay", "env.reorder", "env.duplicate", "env.drop"
 NETEM_SUPPORTED_OPERATORS = ("env.delay", "env.reorder", "env.duplicate")
 NETEM_PARAMETER = {"env.delay": "delay_ms", "env.reorder": "reorder_pct",
                    "env.duplicate": "duplicate_pct"}
+
+
+def topology_application_supported(receipt):
+    """Static carrier support only; never an application or effect receipt."""
+    return (receipt["operator_id"] in SUPPORTED_OPERATORS
+            or is_deadline_configuration_delay(receipt))
+
+
+def _topology_model_terminal(plan):
+    from r2f.core.mutation_plan import mutation_plan_noop_reason
+    return bool(mutation_plan_noop_reason(plan) or any(
+        op.applicability_status == "rejected"
+        or op.applicability_result.get("expected_disposition") == "expect_guard_reject"
+        for op in plan.operations))
+
+
+def topology_application_admission_reason(plan):
+    """Name statically unauditable layers without restricting model generation.
+
+    This is not application/effect evidence. Whole-plan no-ops and expected
+    guards retain their existing model terminals; live receipts remain required.
+    """
+    if _topology_model_terminal(plan):
+        return
+    final = {ep["logical_id"]: ep for ep in plan.final_config["topology_program"]["endpoints"]}
+    configuration = {"param.enum", "queue.depth", "param.boundary", "relation.pair",
+                     "timing.shift", "lease.value", "filter.expr", "env.delay"}
+    for receipt in topology_input_layer_receipts(plan):
+        if not topology_application_supported(receipt):
+            return "operator_application_auditor_not_implemented:" + receipt["operator_id"]
+        if receipt["operator_id"] not in configuration:
+            continue
+        before = {ep["logical_id"]: ep for ep in receipt["input_before"]["endpoints"]}
+        for after in receipt["input_after"]["endpoints"]:
+            eid = after["logical_id"]
+            if eid not in before:
+                continue
+            for key, value in after.items():
+                if before[eid].get(key) == value:
+                    continue
+                fields = ([(field, item) for field, item in value.items()
+                           if before[eid].get(key, {}).get(field) != item]
+                          if key == "qos" else [(None, value)])
+                for field, item in fields:
+                    observed = final.get(eid, {}).get(key)
+                    if field is not None:
+                        observed = (observed or {}).get(field)
+                    if observed != item:
+                        return ("configuration_effect_overridden_by_later_layer:"
+                                + eid + ":" + key + (":" + field if field else ""))
+    return None
+
+
+def topology_execution_admission_reason(plan, config):
+    """Reject known application/observation gaps, without granting runtime credit.
+
+    Fast DDS blackbox has public aggregate counts but no directed peer API.
+    Count concurrent endpoints per topic, not all declared endpoints: sequential
+    reuse and independent 1W1R topics retain the legacy observation route.
+    Explicit instrumentation still requires its separate route/build validation.
+    """
+    blocker = topology_application_admission_reason(plan)
+    if (blocker is not None or _topology_model_terminal(plan)
+            or config.get("rmw") != "rmw_fastrtps_cpp"
+            or config.get("observation_mode", "blackbox") != "blackbox"):
+        return blocker
+    if any(op.parameters.get("operator_id") == "filter.expr" for op in plan.operations):
+        return None
+    program = plan.final_config["topology_program"]
+    endpoints = {ep["logical_id"]: ep for ep in program["endpoints"]}
+    active = {}
+    for action in program["actions"]:
+        eid = action["endpoint_id"]
+        if action["op"] in {"create", "recreate"}:
+            active[eid] = endpoints[eid]
+        elif action["op"] == "destroy":
+            active.pop(eid, None)
+        by_topic = {}
+        for ep in active.values():
+            counts = by_topic.setdefault(ep["topic"], {"writer": 0, "reader": 0})
+            counts[ep["role"]] += 1
+        if any(c["writer"] and c["reader"] and c["writer"] + c["reader"] > 2
+               for c in by_topic.values()):
+            return "fastdds_blackbox_directed_pair_matching_unavailable"
+    return None
 
 
 def topology_route_requested(config):
@@ -208,7 +293,7 @@ def run_topology_route(config, output_dir, *, backend=None):
     result = run_topology(deepcopy(plan.final_config["topology_program"]), cfg, output_dir, backend=backend)
     result["runtime_capability"] = TOPOLOGY_CAPABILITY
     result["route_binding"] = cfg["topology_route_binding"]
-    result["application_audit"] = audit_topology_application(plan, cfg["input_layer_receipts"], result)
+    result["application_audit"] = audit_topology_application(plan, cfg["input_layer_receipts"], result, config=cfg)
     # These are separate artifact/application observations, not a candidate or
     # oracle verdict. Preserve the original scenario receipt and all failures.
     result.setdefault("scenario_mutation_receipt", deepcopy(result["mutation_receipt"]))
@@ -235,7 +320,148 @@ def _raw(runtime):
     return rows, str(path), digest
 
 
-def _action_proof(action, events):
+def _group_application_context(program, events):
+    """Index already lineage-authenticated raw; never accept caller opt-in flags."""
+    from .participant_groups import closed_destroy_receipts
+    retirements = closed_destroy_receipts(program, events, before_index=len(events))
+    for retirement in retirements:
+        if any(events[retirement[k + "_ref"]].get("command", "destroy_endpoint")
+               != "destroy_endpoint" for k in ("request", "cleanup", "ack", "controller")):
+            raise ValueError("group_application:unknown_retirement_command")
+    tokens = {(e["logical_id"], e["generation"]): e for e in events
+              if e.get("event") == "endpoint_created"}
+    creates = {}
+    for key, token in tokens.items():
+        requests = [e for e in events if e.get("event") == "group_command_requested"
+                    and e.get("command") == "create_endpoint"
+                    and (e.get("logical_id"), e.get("generation")) == key]
+        if len(requests) != 1:
+            raise ValueError("group_application:create_request_ambiguous")
+        request = requests[0]
+        # project_lineage has checked exact process/context/incarnation links.
+        bound = [e for e in events if e.get("event") == "endpoint_group_bound"
+                 and e.get("endpoint", {}).get("endpoint_gid") == token["endpoint_gid"]]
+        acks = [e for e in events if e.get("event") == "command_done"
+                and e.get("group_id") == token["group_id"]
+                and e.get("command_id") == request["command_id"]]
+        if len(bound) != 1 or len(acks) != 1:
+            raise ValueError("group_application:create_binding_or_ack_ambiguous")
+        creates[key] = [request, token, bound[0], acks[0]]
+    return {"creates": creates, "retirements": {
+        (events[r["controller_ref"]]["logical_id"],
+         events[r["controller_ref"]]["generation"]): r for r in retirements}}
+
+
+def _group_lifecycle_proof(action, events, start, end, receipt, context):
+    """Use closed chains once authenticated, but enforce each action's prefix."""
+    def require(ok):
+        if not ok:
+            raise ValueError("group_application:action_identity_or_chronology_not_proven")
+
+    def ordered(rows):
+        return all(a["event_index"] < b["event_index"]
+                   and a["monotonic_ns"] <= b["monotonic_ns"]
+                   for a, b in zip(rows, rows[1:]))
+
+    eid, gen, op = action["endpoint_id"], action["generation"], action["op"]
+    before, after = start.get("before") or {}, receipt.get("after") or {}
+    require(ordered([start, end]))
+    if op == "destroy":
+        require(before.get("generation") == gen and before.get("alive") is True
+                and after.get("generation") == gen and after.get("alive") is False)
+        retirement = context["retirements"].get((eid, gen))
+        require(retirement is not None)
+        chain = [events[retirement[k + "_ref"]] for k in
+                 ("action_begin", "request", "cleanup", "ack", "controller", "action_done")]
+        require(chain[0] is start and chain[-1] is end)
+        require(ordered([context["creates"][(eid, gen)][-1], start]))
+        return [e["event_index"] for e in chain]
+
+    creation = context["creates"].get((eid, gen))
+    require(creation is not None and ordered([start, *creation, end]))
+    created = creation[1]
+    identity = ("endpoint_gid", "pid", "process_start_ticks", "endpoint_generation")
+    require(all(created.get(k) is not None and after.get(k) == created[k] for k in identity)
+            and all(created.get(k) is not None for k in ("topic", "message_type", "qos"))
+            and after.get("generation") == gen and after.get("alive") is True
+            and before.get("generation") == gen - 1)
+    refs = [e["event_index"] for e in creation]
+    if op == "create":
+        require(gen == 1 and before.get("alive") is False)
+    else:
+        predecessor = context["creates"].get((eid, gen - 1))
+        retirement = context["retirements"].get((eid, gen - 1))
+        require(predecessor is not None and retirement is not None)
+        prior = predecessor[1]
+        require(all(prior.get(k) == created.get(k) for k in
+                    ("pid", "pgid", "process_start_ticks", "group_id",
+                     "context_instance_id", "worker_instance_id"))
+                and all(prior.get(k) != created.get(k) for k in
+                        ("endpoint_gid", "endpoint_generation")))
+        chain = [events[retirement[k + "_ref"]] for k in
+                 ("action_begin", "request", "cleanup", "ack", "controller", "action_done")]
+        if before.get("alive") is True:  # implicit recreate retires within this action
+            require(chain[0] is start and chain[-1] is end
+                    and ordered([*chain[:-1], *creation, end]))
+        else:  # explicit destroy must have completed before recreate begins
+            require(before.get("alive") is False and chain[0]["action"]["op"] == "destroy"
+                    and ordered([*chain, start, *creation, end]))
+        refs.extend(e["event_index"] for e in chain)
+    return [start["event_index"], end["event_index"], *refs]
+
+
+def _barrier_application_proof(action, events, start, end, receipt):
+    """Prove the observation ran; DDS semantics remain the oracle's concern."""
+    from .topology_pair import _delivery_snapshot_chain
+    from .topology_worker import TopologyBackendError
+
+    segment = events[start["event_index"] + 1:end["event_index"]]
+    barriers = [e for e in segment if e.get("event") == "topology_barrier"
+                and e.get("action", {}).get("action_id") == action["action_id"]]
+    if len(barriers) != 1:
+        return "barrier_event_missing_or_ambiguous"
+    barrier = barriers[0]
+    if any(barrier.get(key) != value for key, value in receipt.items()):
+        return "barrier_receipt_mismatch"
+    params = action.get("params", {})
+    after = receipt.get("after") or {}
+    condition = params.get("condition")
+    if (condition not in {"all_created", "matched", "delivery", "delivery_sentinel", "quiescent"}
+            or after.get("condition") != condition or after.get("satisfied") is not True
+            or after.get("cancelled") is not False):
+        return "barrier_observation_not_completed"
+    targets = params.get("endpoint_ids") or start.get("before", {}).get("alive", [])
+    if not targets or len(set(targets)) != len(targets):
+        return "barrier_snapshot_scope_missing_or_ambiguous"
+    for logical_id in targets:
+        requests = [e for e in segment if e.get("event") == "topology_snapshot_requested"
+                    and e.get("logical_id") == logical_id
+                    and e["event_index"] < barrier["event_index"]]
+        if not requests:
+            return "barrier_snapshot_request_missing"
+        request = requests[-1]  # Earlier polling attempts are allowed.
+        creations = [e for e in events[:start["event_index"]]
+                     if e.get("event") == "endpoint_created"
+                     and e.get("logical_id") == logical_id
+                     and e.get("generation") == request.get("generation")]
+        if len(creations) != 1:
+            return "barrier_snapshot_generation_not_bound"
+        try:
+            token = endpoint_identity_at(events, creations[0], before_index=request["event_index"])
+            chain = _delivery_snapshot_chain(
+                token, request.get("command_id"), events,
+                after_index=start["event_index"] + 1, before_index=barrier["event_index"])
+        except (ValueError, TopologyBackendError) as exc:
+            return "barrier_snapshot_unproven:" + str(exc)
+        if not start["monotonic_ns"] <= chain[0]["monotonic_ns"] <= chain[-1]["monotonic_ns"] <= barrier["monotonic_ns"] <= end["monotonic_ns"]:
+            return "barrier_snapshot_outside_action_clock"
+        if (after.get("snapshot_command_id") is not None
+                and after["snapshot_command_id"] != request.get("command_id")):
+            return "barrier_snapshot_command_mismatch"
+    return None
+
+
+def _action_proof(action, events, *, group_context=None):
     aid = action["action_id"]
     starts = [e for e in events if e.get("event") == "topology_action_begin" and e.get("action_id") == aid]
     ends = [e for e in events if e.get("event") == "topology_action_done" and e.get("action_id") == aid]
@@ -243,14 +469,34 @@ def _action_proof(action, events):
         return [], "action_begin_done_missing_or_ambiguous"
     start, end = starts[0], ends[0]
     receipt = end.get("receipt") or {}
+    segment = events[start["event_index"] + 1:end["event_index"]]
+    is_signal_crash_action = (
+        receipt.get("disposition") == "worker_signal_crash"
+        and any(e.get("event") == "worker_signal_crash" for e in segment)
+    )
+    is_passthrough_failed_update = (
+        action.get("op") == "update_filter"
+        and bool((action.get("params") or {}).get("passthrough_invalid"))
+        and (receipt.get("filter_update_receipt") or {}).get("api_status") == "failed"
+        and any(e.get("event") == "content_filter_api_call" and e.get("api_stage") == "set_begin"
+                for e in segment)
+    )
     if (start.get("action") != action or end.get("action") != action
-            or receipt.get("action") != action or receipt.get("satisfied") is not True
+            or receipt.get("action") != action
+            or (receipt.get("satisfied") is not True and not (is_signal_crash_action or is_passthrough_failed_update))
             or start["event_index"] >= end["event_index"]
             or receipt.get("before") != start.get("before")):
         return [], "action_input_guard_or_chronology_not_proven"
-    segment = events[start["event_index"] + 1:end["event_index"]]
+    if is_signal_crash_action or is_passthrough_failed_update:
+        return [start["event_index"], end["event_index"]] + [e["event_index"] for e in segment], None
     op = action["op"]
     eid, gen = action["endpoint_id"], action["generation"]
+    if group_context is not None and op in {"create", "recreate", "destroy"}:
+        try:
+            refs = _group_lifecycle_proof(action, events, start, end, receipt, group_context)
+            return refs + [e["event_index"] for e in segment], None
+        except (ValueError, KeyError) as exc:
+            return [], str(exc)
     if op in {"create", "recreate"}:
         creates = [e for e in segment if e.get("event") == "endpoint_created"
                    and e.get("logical_id") == eid and e.get("generation") == gen]
@@ -322,6 +568,10 @@ def _action_proof(action, events):
         if token.get("real_ros") is not True and not (
                 retired.get("fixture") is True and retired.get("real_ros") is False):
             return [], "fixture_provenance_missing"
+    elif op == "barrier":
+        reason = _barrier_application_proof(action, events, start, end, receipt)
+        if reason is not None:
+            return [], reason
     elif op == "snapshot":
         if not any(e.get("event") == "topology_pair_observation" for e in segment):
             return [], "snapshot_raw_observation_missing"
@@ -569,7 +819,7 @@ def _worker_configuration_proven(created, program):
     if source != "public_endpoint_actual_qos":
         return False
     from .qos_binding import validate_created_qos
-    from .topology_worker import endpoint_expressibility
+    from .topology_worker import observed_endpoint_expressibility
     try:
         specs = [e for e in program["endpoints"]
                  if e.get("logical_id") == created.get("logical_id")]
@@ -581,14 +831,14 @@ def _worker_configuration_proven(created, program):
         if (created.get("identity_source") != api or created.get("topic") != spec["topic"]
                 or created.get("message_type") != spec["type_name"]):
             return False
-        requested = endpoint_expressibility(spec, {"rmw": created.get("rmw_identifier")})["public_qos"]
+        requested = observed_endpoint_expressibility(spec, created)["public_qos"]
         validate_created_qos(created, requested)
         return True
-    except (ValueError, TypeError, KeyError, RuntimeError):
+    except (ValueError, TypeError, KeyError, RuntimeError, TopologyUnsupported):
         return False
 
 
-def audit_topology_application(plan, input_layer_receipts, runtime):
+def audit_topology_application(plan, input_layer_receipts, runtime, *, config=None):
     """Audit per-layer input→application, retaining unsupported/unknown gaps.
 
     Endpoint count: exact created configuration/generation identities for all
@@ -596,8 +846,10 @@ def audit_topology_application(plan, input_layer_receipts, runtime):
     Insert/delete/swap: complete final action trace + raw begin/done/effects,
     omitted actions absent, swapped order observed. Deletion proves omission,
     not an independent DDS defect. Generation: new identity + predecessor close.
-    New relation/timing layers delegate raw reflection to the independent
-    operator auditor without claiming match/lifecycle effects or a hit.
+    Configuration layers delegate reflection to the independent auditor.
+    Relation responses additionally require direct raw-bound pair snapshots;
+    configuration hits and response receipts still require formal qualification.
+    No match transition, delivery, or timing lifecycle is inferred from them.
     The three legacy configuration operators keep their existing hit contract.
     An overwritten layer is unknown, never a blanket hit. Other operators remain
     named unsupported; downstream fact/oracle adapters own their own raw audits.
@@ -638,10 +890,27 @@ def audit_topology_application(plan, input_layer_receipts, runtime):
         measured_environment = environments[0].get("environment", {}) if len(environments) == 1 else {}
         observed_safety = all(measured_environment.get(k, {}).get("ok") is True
                               for k in ("process_scan", "old_lock_scan", "rtps_probe"))
-        expected_source_phases = ["before_preflight", "after_preflight", "before_presteps"] + ["before_action:" + a["action_id"] for a in program["actions"]] + ["after_actions", "after_cleanup"]
+        from r2f.campaign.identity import source_identity_admitted
+        has_signal_crash = any(e.get("event") == "worker_signal_crash" for e in events)
+        crashed_worker_keys = {
+            (e.get("logical_id"), e.get("generation"))
+            for e in events if e.get("event") == "worker_signal_crash"
+        }
+        executed_actions = program["actions"]
+        if has_signal_crash:
+            begun_ids = [e.get("action_id") for e in events if e.get("event") == "topology_action_begin"]
+            if begun_ids and begun_ids == [a["action_id"] for a in program["actions"][:len(begun_ids)]]:
+                executed_actions = program["actions"][:len(begun_ids)]
+        expected_source_phases = ["before_preflight", "after_preflight", "before_presteps"] + ["before_action:" + a["action_id"] for a in executed_actions] + ["after_actions", "after_cleanup"]
         source_phases_complete = [e.get("phase") for e in sources] == expected_source_phases
         from .topology_pair import _execution_workers
-        workers = _execution_workers(events, path)
+        workers = _execution_workers(events, path, program, config=config)
+        from .participant_groups import enabled, project_lineage
+        grouped = enabled(program)
+        group_context = None
+        if grouped:
+            project_lineage(program, events, path, config=config)  # exact raw-bound opt-in only
+            group_context = _group_application_context(program, events)
         worker_provenance = bool(created_workers) and all(
             e.get("backend") == ROS_BACKEND and e.get("real_ros") is True
             and _worker_configuration_proven(e, program)
@@ -649,19 +918,21 @@ def audit_topology_application(plan, input_layer_receipts, runtime):
             and e.get("rmw_identifier") in {"rmw_cyclonedds_cpp", "rmw_fastrtps_cpp"}
             and all(e.get(k) is not None for k in ("pid", "process_start_ticks", "endpoint_generation", "endpoint_gid"))
             for e in created_workers) and all(
-                not w["unknowns"] and w["fresh_process"] and w["separate_context"]
-                and w["returncode"] == 0 and w["closed"] for w in workers)
+                not w["unknowns"] and w["fresh_process"]
+                and (w.get('group_context_owned') is True if grouped else w['separate_context'])
+                and (w["returncode"] == 0 or (w["logical_id"], w["generation"]) in crashed_worker_keys)
+                and w["closed"] for w in workers)
         ready = {"environment_ok": len(environments) == 1 and environments[0].get("ok") is True,
                  "locks_held": len(locks) == 1 and len(locks[0].get("locks", [])) == 3,
                  "source_identity_ok": source_phases_complete and all(
-                     e.get("source", {}).get("source_frozen") is True
+                     source_identity_admitted(e.get("source"))
                      and e.get("source") == sources[0].get("source") for e in sources),
                  "topology_capability_admitted": binding.get("capability") == TOPOLOGY_CAPABILITY}
         presteps_proven = _presteps_proven(events, ready)
         audit["canonical_preconditions_observed"] = presteps_proven
         real = (not fixture and presteps_proven and source_phases_complete and observed_safety and worker_provenance
                 and len(prepared) == 1 and prepared[0].get("ros_execution") is True
-                and bool(sources) and all(e.get("source", {}).get("source_frozen") is True
+                and bool(sources) and all(source_identity_admitted(e.get("source"))
                 and e.get("source") == sources[0].get("source") for e in sources)
                 and sources[-1].get("phase") == "after_cleanup"
                 and len(clean) == len(locks) == len(released) == len(environments) == 1
@@ -679,9 +950,12 @@ def audit_topology_application(plan, input_layer_receipts, runtime):
         if not real and not fixture:
             audit["reasons"].append("raw_formal_execution_qualification_incomplete")
         from .topology_concurrency import action_trace_complete
-        trace_complete = action_trace_complete(events, program["actions"])
+        trace_complete = action_trace_complete(events, executed_actions)
+        executed_action_ids = {a["action_id"] for a in executed_actions}
         final_actions = {a["action_id"]: a for a in program["actions"]}
-        all_proofs = {aid: _action_proof(action, events) for aid, action in final_actions.items()}
+        all_proofs = {aid: _action_proof(action, events, group_context=group_context)
+                      for aid, action in final_actions.items()
+                      if (not has_signal_crash or aid in executed_action_ids)}
         netem_audit_status = (audit.get("netem_application") or {}).get("status")
         operator_records = {}
         for index, receipt in enumerate(input_layer_receipts):
@@ -700,7 +974,7 @@ def audit_topology_application(plan, input_layer_receipts, runtime):
                      "status": "unknown", "reasons": [], "raw_refs": [], "hit": False,
                      "execution_evidence": False, "candidate_eligible": False}
             audit["layers"].append(layer)
-            if operator not in SUPPORTED_OPERATORS and not configuration_audit:
+            if not topology_application_supported(receipt):
                 reasons = ["operator_application_auditor_not_implemented:" + operator]
                 if operator in NETEM_NAMED_OPERATORS:
                     # The netem window is a config-level environment mutation
@@ -740,8 +1014,8 @@ def audit_topology_application(plan, input_layer_receipts, runtime):
                 # distinct observed schemas; neither is filled from config.
                 expected_qos = spec["qos"]
                 if created.get("backend") != OFFLINE_BACKEND:
-                    from .topology_worker import endpoint_expressibility
-                    expected_qos = endpoint_expressibility(spec, {"rmw": created.get("rmw_identifier")})["public_qos"]
+                    from .topology_worker import observed_endpoint_expressibility
+                    expected_qos = observed_endpoint_expressibility(spec, created)["public_qos"]
                 observed_qos = created.get("qos")
                 if created.get("backend") != OFFLINE_BACKEND:
                     mandatory = {"reliability", "durability", "deadline_ns", "liveliness", "liveliness_lease_duration_ns"}
@@ -791,7 +1065,15 @@ def audit_topology_application(plan, input_layer_receipts, runtime):
                     layer["reasons"].append("configuration_delta_missing")
                 for spec in changed:
                     eid = spec["logical_id"]
-                    if final_eps.get(eid) != spec:
+                    # Compose independent QoS mutations on the same endpoint.
+                    # Only replacement of this layer's changed fields cancels it;
+                    # a later deadline must not invalidate an earlier depth.
+                    old_qos = old_eps.get(eid, {}).get("qos", {})
+                    changed_qos = {key: value for key, value in spec.get("qos", {}).items()
+                                   if old_qos.get(key) != value}
+                    final_qos = final_eps.get(eid, {}).get("qos", {})
+                    if not changed_qos or any(final_qos.get(key) != value
+                                              for key, value in changed_qos.items()):
                         layer["reasons"].append("configuration_effect_overridden_by_later_layer:" + eid)
                     creation_actions = [a for a in after["actions"] if a["endpoint_id"] == eid and a["op"] in {"create", "recreate"}]
                     if not creation_actions:
@@ -802,7 +1084,7 @@ def audit_topology_application(plan, input_layer_receipts, runtime):
                 layer["operator_application"] = operator_record
                 for key in ("configuration_application_observed", "application_kind", "qos_delta", "relation_pair", "observed_qos", "dds_contract",
                             "observed_effect", "timing_delta", "effect_scope",
-                            "effect_observation", "limitations", "public_input_interventions",
+                            "effect_observation", "relation_effect_proven", "limitations", "public_input_interventions",
                             "configuration_intervention_proven", "configuration_generations",
                             "filter_generations", "filter_scope", "filter_false_implies_unmatch",
                             "dynamic_update_covered", "lease_covered"):
@@ -822,8 +1104,13 @@ def audit_topology_application(plan, input_layer_receipts, runtime):
             if not affected and not removed and operator != "endpoint.count":
                 layer["reasons"].append("operator_effect_not_identified")
             proof_actions = set(final_actions) if operator in {"endpoint.count", "action.delete", "action.swap"} else affected
-            proof_actions |= {aid for aid, a in final_actions.items() if a["op"] in {"create", "recreate"}}
+            # Shared retirement is part of the creation proof even for QoS layers.
+            # Do not hide an invalid destroy action behind a valid recreate chain.
+            proof_actions |= {aid for aid, a in final_actions.items()
+                              if a["op"] in {"create", "recreate"} or (grouped and a["op"] == "destroy")}
             for aid in sorted(proof_actions):
+                if has_signal_crash and aid not in executed_action_ids:
+                    continue
                 refs, reason = all_proofs.get(aid, ([], "action_not_in_final_program"))
                 layer["raw_refs"].extend(refs)
                 if reason:
@@ -838,7 +1125,8 @@ def audit_topology_application(plan, input_layer_receipts, runtime):
                     layer.update(
                         configuration_intervention_proven=(
                             operator_record.get("configuration_intervention_proven") is True),
-                        effect_observed=False)
+                        effect_observed=bool(real and layer["hit"] and operator == "relation.pair"
+                                             and operator_record.get("relation_effect_proven") is True))
             if configuration_audit:
                 layer["operator_application"].update(
                     status=layer["status"], raw_refs=deepcopy(layer["raw_refs"]),
@@ -854,6 +1142,6 @@ def audit_topology_application(plan, input_layer_receipts, runtime):
                                             effect_observed=all_observed and all(
                                                 l.get("effect_observed", l["hit"]) for l in audit["layers"]))
         audit["receipt_reason"] = audit["status"]
-    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, TopologyUnsupported) as exc:
         audit.update(status="invalid", reasons=[type(exc).__name__ + ":" + str(exc)])
     return audit

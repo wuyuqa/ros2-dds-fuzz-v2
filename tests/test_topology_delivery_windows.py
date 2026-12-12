@@ -346,7 +346,7 @@ def test_worker_alias_writer2_is_in_raw_active_writer_inventory(tmp_path):
     assert not boundary["window_complete"]
     closes = [e for e in events if e["event"] == "topology_delivery_window_closed"]
     assert closes and not any(c["window_complete"] for c in closes)
-    assert all("active_writer_generation_not_raw_unique" in c["reasons"] for c in closes)
+    assert all("receive_active_writer_generation_not_raw_unique" in c["reasons"] for c in closes)
 
 
 def test_writer_without_reader_keeps_original_send_actions(tmp_path):
@@ -360,12 +360,11 @@ def test_writer_without_reader_keeps_original_send_actions(tmp_path):
     assert len([e for e in events if e["event"] == "send"]) == 3
     assert not any(e["event"] in {"receive", "topology_delivery_window_open",
                                  "topology_delivery_window_closed"} for e in events)
-    assert not boundary["window_complete"] and boundary["delivery_window_refs"] == []
-    assert "no_current_pair_delivery_window" in boundary["limitations"]
-    assert runtime["runtime_status"] == "completed_with_unknown"
-    missing, = [row for row in runtime["unknowns"] if row["reason"] == "delivery_window_incomplete"]
-    assert missing["delivery_status"] == "no_obligation"
-    assert missing["raw_event_ref"] == boundary["event_index"]
+    assert boundary["window_complete"] and boundary["delivery_window_refs"] == []
+    assert boundary["delivery_applicability"] == "not_applicable_no_live_pair"
+    assert "no_current_pair_delivery_window" not in boundary["limitations"]
+    assert runtime["runtime_status"] == "completed"
+    assert runtime["unknowns"] == []
 
 
 def test_failed_cleanup_adds_incomplete_terminal_boundary_without_rewriting_close(tmp_path):
@@ -454,3 +453,17 @@ def test_malformed_or_stale_snapshot_is_not_a_fresh_open_gate(tmp_path, fault):
     assert not any(e["event"] in {"send", "topology_delivery_window_open"} for e in events)
     assert any(r["kind"] == "tool" for r in runtime["guard_receipts"])
     assert not boundary["window_complete"]
+
+
+def test_retiring_last_reader_does_not_erase_an_incomplete_window(tmp_path):
+    program = _program()
+    batch, = [a for a in program["actions"] if a["op"] == "publish_batch"]
+    batch["params"]["count"] = 3
+    program["actions"][-1:-1] = [_action("retire_reader", "destroy", "r0", 1)]
+    runtime, events, _, boundary = _run(tmp_path, program, backend=WindowFixture(omit={2}))
+    assert any(not e["window_complete"] for e in events
+               if e["event"] == "topology_delivery_window_closed")
+    assert boundary["delivery_applicability"] == "not_applicable_no_live_pair"
+    assert not boundary["window_complete"]
+    assert runtime["runtime_status"] == "completed_with_unknown"
+    assert any(row["reason"] == "delivery_window_incomplete" for row in runtime["unknowns"])

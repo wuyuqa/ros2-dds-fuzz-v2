@@ -10,6 +10,7 @@ import pytest
 from r2f.campaign.topology_filter_decision import native_filter_decision_evidence, _decode
 from r2f.instrumentation.fastdds_filter_trace.observer import Record, decode_record
 from r2f.instrumentation.fastdds_peer.activation import reference_from_config
+from historical_fastdds_peer import select_historical_peer_source
 
 
 @pytest.fixture(autouse=True)
@@ -20,7 +21,7 @@ def no_native_loader(monkeypatch):
 
 
 @pytest.fixture
-def live_v5():
+def live_v5(monkeypatch):
     base = Path(__file__).resolve().parents[1] / 'results/main-review/s1-fastdds-peer-runtime-20261120/live-v5'
     cases = list(base.glob('original/cases/*/runtime_config.json'))
     if len(cases) != 1:
@@ -28,6 +29,7 @@ def live_v5():
     config = json.loads(cases[0].read_text())
     path = cases[0].parent / 'runtime/inner-runtime/raw.jsonl'
     rows = [json.loads(line) for line in path.read_text().splitlines()]
+    select_historical_peer_source(monkeypatch, config)
     peer = reference_from_config(config)
     if not Path(peer['manifest_path']).exists():
         pytest.skip('live-v5 independently pinned native build artifacts are not installed')

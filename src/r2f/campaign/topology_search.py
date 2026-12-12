@@ -18,7 +18,11 @@ SELECTORS = {
     "relation.pair": {"pair": {"RR", "RB", "BB", "BR"}},
     "timing.shift": {"offset_sec": None},
     "lease.value": {"special_class": {"zero", "finite", "infinite"}},
-    "filter.expr": {"filter_variant": {"valid", "invalid", "empty"}},
+    "filter.expr": {"filter_variant": {
+        "valid", "invalid", "empty",
+        "boundary_suffix", "boundary_contains",
+        "type_mismatch", "syntax_invalid", "state_transition_invalid",
+    }},
 }
 
 
@@ -166,14 +170,43 @@ def generate(parent, task, desc):
     # The previous generation's final config is the only submitted parent.
     requests = task_requests(task)
     try:
-        return make_topology_plan(parent["final_config"]["topology_program"],
-                                  requests, rng_seed=task["rng_seed"])
+        return _search_plan(parent["final_config"]["topology_program"],
+                            requests, rng_seed=task["rng_seed"])
     except ValueError as exc:
         if not is_chain(desc):
             raise
         # Prefixes diagnose a failed full request only. Never return a shortened
         # plan or count an unattempted suffix as generated/executable.
         raise ChainGenerationRejected(str(exc), rejection_accounting(parent, task)) from exc
+
+
+def _search_plan(program, requests, *, rng_seed):
+    """Reject impossible all-match preconditions; predictions never prove a match.
+
+    Negative QoS programs without such a barrier remain explorable. Unknown
+    compatibility remains a runtime obligation, not a generation rejection.
+    """
+    from r2f.modules.s1.topology_model import predict_graph
+    plan = make_topology_plan(program, requests, rng_seed=rng_seed)
+    final = plan.final_config["topology_program"]
+    for index, action in enumerate(final["actions"]):
+        if action["op"] != "barrier" or action["params"]["condition"] != "matched":
+            continue
+        scope = set(action["params"].get("endpoint_ids") or
+                    [ep["logical_id"] for ep in final["endpoints"]])
+        graph = predict_graph(final, prefix=index)
+        pairs = [pair for pair in graph["pairs"]
+                 if pair["writer_id"] in scope and pair["reader_id"] in scope
+                 and "endpoint_not_alive_in_prefix" not in pair["reasons"]]
+        if not pairs:
+            raise ValueError("matched_barrier_no_live_pair:" + action["action_id"])
+        for pair in pairs:
+            if (pair["status"] == "forbidden"
+                    and "endpoint_existence_pending_runtime_guard" not in pair["reasons"]):
+                raise ValueError("matched_barrier_known_incompatible:" + action["action_id"]
+                                 + ":" + pair["writer_id"] + "->" + pair["reader_id"]
+                                 + ":" + ",".join(pair["reasons"]))
+    return plan
 
 
 CHAINS_SCHEMA = "r2f.topology-search/chains-v1"
@@ -298,7 +331,7 @@ def rejection_accounting(parent, task):
     prefix, failure = None, None
     for length in range(1, len(requests) + 1):
         try:
-            candidate = make_topology_plan(program, requests[:length], rng_seed=task["rng_seed"])
+            candidate = _search_plan(program, requests[:length], rng_seed=task["rng_seed"])
         except ValueError as exc:
             failure = {"layer_index": length - 1, "request": requests[length - 1], "reason": str(exc)}
             break

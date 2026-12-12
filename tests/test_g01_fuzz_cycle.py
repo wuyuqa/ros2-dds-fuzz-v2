@@ -69,7 +69,7 @@ def offline_runtime(*, prohibited_match=False, damage=None):
     return runtime
 
 
-def run(tmp_path, *, bfs=False, seed=1, execute=False, prohibited_match=False, damage=None, maximum=4, initial_pair=None, aggregate=None, source=None):
+def run(tmp_path, *, bfs=False, seed=1, execute=False, prohibited_match=False, damage=None, maximum=4, initial_pair=None, aggregate=None, source=None, runtime_boundary='host', injected_runtime=None):
     doc = profile(bfs)
     # Observation timing is an explicit input override before hashing, never a post-plan patch.
     overrides = {'match_timeout_sec': 0.0, 'publish_interval_sec': 0.0,
@@ -87,8 +87,9 @@ def run(tmp_path, *, bfs=False, seed=1, execute=False, prohibited_match=False, d
     scheduler = ExploratoryScheduler(corpus, feedback, rng_seed=seed, policy='bfs' if bfs else 'fair')
     with patch('r2f.campaign.runner.source_manifest', return_value=deepcopy(source or SOURCE)):
         result = run_exploratory_cycle(tmp_path, corpus=corpus, feedback=feedback, scheduler=scheduler,
-            profile=doc, runtime=offline_runtime(prohibited_match=prohibited_match, damage=damage),
-            execute=execute, max_inputs=maximum, run_id=tmp_path.name, feedback_aggregate=aggregate)
+            profile=doc, runtime=injected_runtime or offline_runtime(prohibited_match=prohibited_match, damage=damage),
+            execute=execute, max_inputs=maximum, run_id=tmp_path.name, feedback_aggregate=aggregate,
+            runtime_boundary=runtime_boundary)
     return result
 
 
@@ -165,8 +166,17 @@ def test_cycle_never_trusts_missing_tampered_or_runtime_returned_facts(tmp_path,
     row = cycle['rows'][0]
     assert not row.get('candidate_eligible')
     if damage == 'forged_summary':
-        assert row['oracle_verdict'] == 'pass'  # BB raw, false returned BR fact ignored
-        assert row['rule_id'] == 's1.discovery.compatibility_guard.v1'
+        # The persisted runtime result and returned evidence must agree before
+        # ingest. A forged return is a tool failure, even when raw is healthy.
+        assert row['oracle_verdict'] == 'unknown'
+        assert row['execution_stage'] == 'aborted'
+        assert row['abort_reason'] == 'runner_wrapper_failure'
+        assert row['runner_exception']['detail'] == 'runtime_result_differs_from_returned_evidence'
+        saved = json.loads(Path(row['runtime_result_path']).read_text())
+        assert saved.get('relation_guard_facts') != {
+            'incompatible': True, 'identity_backed_delivery': True}
+        raw = Path(saved['raw_path'])
+        assert hashlib.sha256(raw.read_bytes()).hexdigest() == saved['raw_sha256']
     else:
         assert row['oracle_verdict'] != 'pass'
         assert row['execution_stage'] == 'aborted'
@@ -364,3 +374,69 @@ def test_isolated_g01_formal_identity_gate_is_offline_compatible(tmp_path):
     assert identity['effective_input_sha256'] == saved['effective_input_sha256']
     assert identity['target_sha256'] == canonical_hash(saved['scenario']['target'])
     assert not row.get('actual_run')
+
+
+def test_isolated_br_unknown_continues_without_judged_or_coverage_credit(tmp_path):
+    """Synthetic boundary outputs; canonical raw ingest and shared BFS are real."""
+    from r2f.campaign import replay, runner
+    from r2f.reports import run_report
+    runtime = offline_runtime()
+    frozen = dict(SOURCE, source_frozen=True, dirty_behavior_paths=[])
+
+    def strict_boundary(origin, config, result, row, **kwargs):
+        judged = row.get('execution_stage') == 'judged'
+        return {'real_ros_execution': judged, 'real_runtime_attempt': True,
+                'qualification_errors': [] if judged else ['real_judged_execution_missing'],
+                'boundary_audit': {'valid': True}}
+
+    with patch.object(replay, '_qualification', side_effect=strict_boundary), \
+         patch.object(run_report, 'source_manifest', return_value=frozen), \
+         patch.object(runner, 'runtime_for_boundary', return_value=runtime):
+        cycle = run(tmp_path / 'isolated-br', bfs=True, execute=True, maximum=5,
+                    initial_pair='RR', source=frozen, runtime_boundary='isolated_netns',
+                    injected_runtime=runtime)
+    assert cycle['abort'] is None, cycle['abort']
+    positions = [i for i, row in enumerate(cycle['rows']) if row.get('actual_run')
+                 and row.get('final_input', {}).get('pair_relation') == 'BR']
+    assert positions
+    assert any(row.get('actual_run') for row in cycle['rows'][positions[0] + 1:])
+    for index in positions:
+        row = cycle['rows'][index]
+        assert row['execution_stage'] == 'mutation_applied'
+        assert row['oracle_verdict'] == 'unknown'
+        assert row['mutation_receipt']['hit'] is True
+        assert row['mutation_receipt']['effect_observed'] is False
+        q = row['boundary_qualification']
+        assert q['status'] == 'terminal_unqualified' and q['continuation_eligible']
+        assert not q['eligible'] and q['errors'] == ['real_judged_execution_missing']
+        assert all(row.get(k) is False for k in ('candidate_eligible', 'feedback_eligible', 'seal_eligible'))
+        assert row['corpus_offer']['accepted'] is False
+    assert all(not event['coverage'] for event in cycle['feedback']['events']
+               if event.get('cell_id') in {cycle['rows'][i]['cell_id'] for i in positions})
+
+    report = json.loads(Path(cycle['report_path']).read_text())
+    assert report['producer_valid'] is True, report['producer_validation_errors']
+    assert report['audit']['rows_verified'] == len(cycle['rows']), report['audit']
+    assert report['audit']['errors'] == [], report['audit']['errors']
+    # The same exception must not admit tampering, health gaps or extra strict
+    # errors. Reuse the completed case instead of generating extra campaigns.
+    original = cycle['rows'][positions[0]]
+    config = json.loads(Path(original['runtime_config_path']).read_text())
+    result = json.loads(Path(original['runtime_result_path']).read_text())
+    runtime_root = Path(original['runtime_result_path']).parent
+    for damage in ('receipt', 'health', 'candidate', 'verdict', 'boundary', 'extra_error', 'raw'):
+        changed = deepcopy(original)
+        qualified = strict_boundary(None, config, result, changed)
+        if damage == 'receipt': changed['mutation_receipt']['effect_observed'] = True
+        elif damage == 'health': changed['typed_facts']['process_healthy'] = False
+        elif damage == 'candidate': changed['candidate_eligible'] = True
+        elif damage == 'verdict': changed['oracle_verdict'] = 'pass'
+        elif damage == 'boundary': qualified['boundary_audit']['valid'] = False
+        elif damage == 'extra_error': qualified['qualification_errors'].append('runtime_raw_missing_or_invalid')
+        else: Path(result['raw_path']).write_text('tampered\n')
+        with patch.object(replay, '_qualification', return_value=qualified), \
+             patch.object(run_report, 'source_manifest', return_value=frozen):
+            q = run_report.execution_boundary_qualification('isolated_netns', config=config,
+                result=result, row=changed, formal_runtime=True, output_root=runtime_root)
+        assert q['status'] == 'invalid' and not q['continuation_eligible'], (damage, q)
+        assert not q['eligible']

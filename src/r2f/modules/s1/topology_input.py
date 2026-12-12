@@ -45,6 +45,7 @@ TOPOLOGY_EVALUATOR = "s1.topology.program_consistency.evaluate.v1"
 TOPOLOGY_FORBIDDEN_RESIDUALS = (
     "topology.identity_mismatch", "topology.pair_graph_mismatch",
     "topology.closed_delivery_gap", "topology.guard_side_effect",
+    "topology.cft_predicate_mismatch", "topology.worker_signal_crash",
 )
 
 

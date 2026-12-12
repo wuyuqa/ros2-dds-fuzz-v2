@@ -1,0 +1,21 @@
+{
+  "schema_version": "r2f.s8-fuzz-profile/v1",
+  "profile_id": "s8-lifecycle-long",
+  "campaign_kind": "exploratory",
+  "allow_dirty_explore": true,
+  "continuous_evolution": true,
+  "artifact_diet": true,
+  "checkpoint_every": 5,
+  "rmws": [
+    "rmw_fastrtps_cpp",
+    "rmw_cyclonedds_cpp"
+  ],
+  "budget": {
+    "max_inputs": 500
+  },
+  "runtime": {
+    "ros_setup": "/opt/ros/jazzy/setup.bash",
+    "target_duration_sec": 3.1,
+    "malloc_perturb": 42
+  }
+}

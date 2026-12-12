@@ -11,3 +11,27 @@ dependencies = []
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"r2f.runtime" = ["matching_qos_bridge.cpp", "native_string_sample.hpp", "identity_sut_probe.c"]
+"r2f.modules.s1" = ["s1_coverage.json", "seed_lineage.json", "fastdds_lifecycle_calibration.json"]
+
+"r2f.instrumentation.fastdds_pdp_trace" = ["hook.cpp", "refresh.cpp"]
+
+[project.optional-dependencies]
+test = ["pytest>=7.4,<10", "pytest-xdist>=3.5,<4", "setuptools>=61", "wheel"]
+
+[tool.pytest.ini_options]
+minversion = "7.4"
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+markers = [
+    "s1_fast: fast S1 blackbox closure unit tests (< 5s)",
+    "s2: S2 QoS policy/history/resource-limits/keyed-instance external blackbox fuzz module unit tests (< 5s)",
+    "s3: S3 RTPS delivery/temporal fuzz module unit tests (< 5s)",
+    "s4: S4 XTypes type schema/discovery/introspection fuzz module unit tests (< 5s)",
+    "s5: S5 wire CDR/RTPS fuzz module unit tests (< 5s)",
+    "s6: S6 transport/locator/reachability external blackbox fuzz module unit tests (< 5s)",
+    "s8: S8 entity lifecycle/callback/service/action fuzz module unit tests (< 5s)",
+    "legacy_audit: historical S1 contract and audit test suite",
+]

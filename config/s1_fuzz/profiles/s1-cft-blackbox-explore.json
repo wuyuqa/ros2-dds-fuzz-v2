@@ -1,0 +1,117 @@
+{
+  "schema_version": "r2f.s1-fuzz-profile/v1",
+  "profile_id": "s1-cft-blackbox-explore",
+  "campaign_kind": "exploratory",
+  "activation": "F2",
+  "enabled": false,
+  "required_catalog_included": false,
+  "runtime_capability": "topology_v1",
+  "target_ids": [
+    "discovery.endpoint_topology.fuzz_v1"
+  ],
+  "surfaces": [
+    "S1.topology.program"
+  ],
+  "rmws": [
+    "rmw_fastrtps_cpp"
+  ],
+  "seed_catalog_status": "authored_v2",
+  "source_schema": "r2f.s1-seed-corpus/v2",
+  "chain_length": 1,
+  "operator_whitelist": [
+    "filter.expr"
+  ],
+  "mutator_whitelist": [
+    "I2.topology_program.v1"
+  ],
+  "budget": {
+    "max_inputs": 6,
+    "max_seconds": 180
+  },
+  "corpus": {
+    "capacity": 64,
+    "bucket_limit": 8
+  },
+  "seed_specs": [
+    {
+      "seed_id": "topology.cft_boundary",
+      "target_id": "discovery.endpoint_topology.fuzz_v1",
+      "surface_id": "S1.topology.program",
+      "mutator_id": "I2.topology_program.v1",
+      "boundary_class": "authored_topology",
+      "expected_disposition": "expect_pass",
+      "executable": true
+    }
+  ],
+  "declared_seed_specs_union": [
+    {
+      "seed_id": "topology.cft_boundary",
+      "target_id": "discovery.endpoint_topology.fuzz_v1",
+      "surface_id": "S1.topology.program",
+      "mutator_id": "I2.topology_program.v1",
+      "boundary_class": "authored_topology",
+      "expected_disposition": "expect_pass",
+      "executable": true
+    }
+  ],
+  "cycles": [
+    {
+      "cycle_id": "s1-closure-verify",
+      "target_id": "discovery.endpoint_topology.fuzz_v1",
+      "surfaces": [
+        "S1.topology.program"
+      ],
+      "seed_specs": [
+        {
+          "seed_id": "topology.cft_boundary",
+          "target_id": "discovery.endpoint_topology.fuzz_v1",
+          "surface_id": "S1.topology.program",
+          "mutator_id": "I2.topology_program.v1",
+          "boundary_class": "authored_topology",
+          "expected_disposition": "expect_pass",
+          "executable": true
+        }
+      ]
+    }
+  ],
+  "description": "Blackbox S1 CFT boundary-length and controlled invalid SQL transition exploration (DDS_three S5.B2 / S8.B1 / S8.B4).",
+  "execution_boundary": "Exploratory S1 blackbox CFT boundary and error-handling exploration via public ROS 2 APIs.",
+  "scheduler_policy": "bfs",
+  "search": {
+    "schema": "r2f.input-search-config/v1",
+    "mode": "input_search_bfs",
+    "max_depth": 1,
+    "max_nodes": 16,
+    "max_tasks": 16,
+    "samples_per_class": 1
+  },
+  "topology_search": {
+    "schema": "r2f.topology-search/v1",
+    "samples": [
+      {
+        "operator_id": "filter.expr",
+        "slot_id": "S1.topology.filter",
+        "class_id": "boundary_suffix",
+        "context": {
+          "filter_variant": "boundary_suffix"
+        }
+      },
+      {
+        "operator_id": "filter.expr",
+        "slot_id": "S1.topology.filter",
+        "class_id": "boundary_contains",
+        "context": {
+          "filter_variant": "boundary_contains"
+        }
+      },
+      {
+        "operator_id": "filter.expr",
+        "slot_id": "S1.topology.filter",
+        "class_id": "state_transition_invalid",
+        "context": {
+          "filter_variant": "state_transition_invalid"
+        }
+      }
+    ]
+  }
+}

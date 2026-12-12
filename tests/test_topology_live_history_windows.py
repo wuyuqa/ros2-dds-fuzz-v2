@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from historical_fastdds_peer import select_historical_peer_source
+
 from r2f.campaign.topology_adapter import facts_from_events
 
 LIVE = Path('/home/wuyuqa/ros2-dds-fuzz-v2/results/main-review/'
@@ -21,13 +23,14 @@ def no_native_or_ros(monkeypatch):
     monkeypatch.setattr('r2f.runtime.topology_worker.RosTopologyBackend.prepare', forbidden)
 
 
-def live_artifacts():
+def live_artifacts(monkeypatch):
     paths = list(LIVE.glob('cases/*/runtime/inner-runtime/runtime_result.json'))
     if not paths:
         pytest.skip('immutable live-v4 artifact not installed')
     runtime_path = paths[0]
     runtime = json.loads(runtime_path.read_text())
     config = json.loads((runtime_path.parents[2] / 'runtime_config.json').read_text())
+    select_historical_peer_source(monkeypatch, config)
     raw = Path(runtime['raw_path'])
     content = raw.read_bytes()
     assert hashlib.sha256(content).hexdigest() == RAW_SHA
@@ -35,8 +38,8 @@ def live_artifacts():
     return events, runtime, config, raw, content
 
 
-def test_live_v4_only_the_unreceived_seq2_remains_a_historical_obligation():
-    events, runtime, config, raw, content = live_artifacts()
+def test_live_v4_only_the_unreceived_seq2_remains_a_historical_obligation(monkeypatch):
+    events, runtime, config, raw, content = live_artifacts(monkeypatch)
     report_before = (LIVE / 'report.json').read_bytes()
     original = deepcopy(events)
     facts = facts_from_events(events, runtime, config)
@@ -167,8 +170,8 @@ def test_replaced_final_reader_generation_cannot_certify_still_live_history(tmp_
     assert all(c is None for c in coverage.values())
 
 
-def test_live_v4_retains_incarnations_gap_and_no_filtering_claim():
-    events, runtime, config, raw, content = live_artifacts()
+def test_live_v4_retains_incarnations_gap_and_no_filtering_claim(monkeypatch):
+    events, runtime, config, raw, content = live_artifacts(monkeypatch)
     facts = facts_from_events(events, runtime, config)
     windows = facts['historical_live_windows']
     assert len(windows) == 8 and all(w['window_projection_valid'] for w in windows)

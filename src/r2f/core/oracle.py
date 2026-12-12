@@ -75,9 +75,11 @@ def attribute_responsibility(record):
     if record.get("identity_complete") is not True or not (record.get("endpoint_identity") or record.get("instrumentation_identity")):
         return result("deferred", "observation", "unknown_evidence")
     expected = record.get("expected_effect_set")
-    if (record.get("window_complete") is not True or record.get("expected_effect_evaluable") is not True
-            or not isinstance(expected, dict) or "allowed_observations" not in expected or "forbidden_residuals" not in expected):
+    if record.get("window_complete") is not True:
         return result("deferred", "observation", "window_incomplete")
+    if (record.get("expected_effect_evaluable") is not True or not isinstance(expected, dict)
+            or "allowed_observations" not in expected or "forbidden_residuals" not in expected):
+        return result("deferred", "observation", "effect_evidence_incomplete")
     verdict = record.get("oracle_verdict")
     if verdict == "unknown" or verdict not in {v.value for v in OracleVerdict}:
         return result("deferred", "observation", "unknown_evidence")

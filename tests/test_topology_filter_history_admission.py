@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from historical_fastdds_peer import select_historical_peer_source
+
 from r2f.campaign.topology_adapter import facts_from_events
 from r2f.modules.s1.topology_oracles import evaluate_topology
 from r2f.modules.s1.topology_input import TOPOLOGY_TARGET
@@ -24,19 +26,20 @@ def no_ros_or_native(monkeypatch):
     monkeypatch.setattr('r2f.runtime.topology_worker.RosTopologyBackend.prepare', forbidden)
 
 
-def actual_artifacts():
+def actual_artifacts(monkeypatch):
     paths = list(LIVE.glob('cases/*/runtime/inner-runtime/runtime_result.json'))
     if not paths:
         pytest.skip('immutable live-v5 artifact not installed')
     p=paths[0];runtime=json.loads(p.read_text())
     config=json.loads((p.parents[2]/'runtime_config.json').read_text())
+    select_historical_peer_source(monkeypatch, config)
     raw=Path(runtime['raw_path']);content=raw.read_bytes()
     assert hashlib.sha256(content).hexdigest()==RAW_SHA
     return [json.loads(line) for line in content.splitlines()],runtime,config,raw,content
 
 
-def test_actual_false_and_positive_sentinel_discharge_only_exact_historical_obligation():
-    events,runtime,config,raw,content=actual_artifacts()
+def test_actual_false_and_positive_sentinel_discharge_only_exact_historical_obligation(monkeypatch):
+    events,runtime,config,raw,content=actual_artifacts(monkeypatch)
     old_events=deepcopy(events);report=(LIVE/'report.json').read_bytes()
     facts=facts_from_events(events,runtime,config)
     assert facts['diagnostic_valid'],facts['unknown_reasons']
@@ -130,7 +133,7 @@ def test_full_adapter_does_not_treat_partial_declared_capture_as_a_waiver(monkey
         else:value['observations']=[o for o in value['observations'] if o['decision'] is (damage=='drop_reject')]
         return value
     monkeypatch.setattr(helper,'native_filter_decision_evidence',partial)
-    events,runtime,config,_,_=actual_artifacts()
+    events,runtime,config,_,_=actual_artifacts(monkeypatch)
     facts=facts_from_events(events,runtime,config)
     assert facts['diagnostic_valid']
     assert [r['event_index'] for r in facts['unresolved_historical_obligations']]==[395]
